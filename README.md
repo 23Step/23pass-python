@@ -34,7 +34,7 @@ app.add_middleware(
     config=Pass23Config(
         site_key=os.environ["PASS23_SITE_KEY"],
         secret_key=os.environ["PASS23_SECRET_KEY"],
-        trusted_geo_provider="cloudflare",  # or "vercel", "cloudfront", "gcp", "auto", "none"
+        trusted_geo_provider="cloudflare",  # or "edge", "vercel", "cloudfront", "gcp", "auto", "none"
     ),
 )
 
@@ -78,9 +78,11 @@ if not res.valid:
 
 ## Security Notes
 
-- **Pin `trusted_geo_provider`** (`"cloudflare"`, `"vercel"`, `"cloudfront"`, `"gcp"`, or `"none"`) to match your upstream CDN so untrusted client-supplied geo headers are ignored. In default `"auto"` mode, conflicting CDN country headers fail closed.
+- **Works on any host or CDN (privacy-preserving regional & VPN detection):** ASGI and WSGI middlewares automatically evaluate truncated IPv4 `/24` and IPv6 `/48` prefixes with a 15-minute local thread-safe LRU cache (raw visitor IPs are never transmitted for regional lookups, and unmatched public routes trigger zero lookups).
+- **Configure `trusted_geo_provider`** (`"auto"`, `"edge"`, `"cloudflare"`, `"vercel"`, `"cloudfront"`, `"gcp"`, or `"none"`) to match your hosting stack.
 - **Session cookies (`v2py.`):** Signed with `HMAC-SHA256` using `cookie_secret` (defaults to `secret_key`), bound to `aud` (tenant hostname), verified locally in `< 0.1 ms`, and automatically revoked on overseas geo-jump or commercial AU VPN ASN detection.
 - **Callback redemption:** `/__23pass/callback` redeems handoff tokens atomically via `POST /api/v1/verify` with `required_strength="lite"` and rejects non-interactive `domestic_fastpath`, `monitor_pass`, and `sdk_action` tokens.
+- **Live Integration Status & Signed Probes:** `pass23` sends `X-23Pass-SDK: pass23-python/2.1.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` for the 23Pass Dashboard **Status** tab and live verification checks (silently ignoring unauthenticated probes).
 - See [SECURITY.md](./SECURITY.md) for responsible disclosure.
 
 ## Documentation & License

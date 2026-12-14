@@ -12,13 +12,19 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 DEFAULT_AUTH_ORIGIN = "https://auth.23pass.com.au"
+SDK_NAME = "pass23-python"
+SDK_VERSION = "2.1.0"
 SESSION_COOKIE_NAME = "__Host-23pass_session"
 DEV_SESSION_COOKIE_NAME = "23pass_session"
 CALLBACK_PATH = "/__23pass/callback"
+_PROBE_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_PROBE_SIG_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
+_PROBE_MAX_CLOCK_SKEW_SECONDS = 300
 _INTERACTIVE_SESSION_LANES = frozenset(
     {"default_id_sms", "default_id_bank", "lite_sms", "lite_bank", "strong_id_sms_bank"}
 )
@@ -72,7 +78,7 @@ def _extract_client_geo(
     lower_headers: Dict[str, str],
     allow_dev_headers: bool,
     trusted_geo_provider: str = "auto",
-) -> Tuple[str, List[int], bool]:
+) -> Tuple[str, List[int], bool, bool]:
     provider = (trusted_geo_provider or "auto").strip().lower()
     dev_country = _read_valid_iso_country(lower_headers.get("x-23pass-dev-country")) if allow_dev_headers else None
 
@@ -80,7 +86,7 @@ def _extract_client_geo(
     geo_conflict = False
     if dev_country:
         country = dev_country
-    elif provider == "none":
+    elif provider in ("none", "edge"):
         country = "XX"
     else:
         if provider == "cloudflare":
@@ -116,7 +122,7 @@ def _extract_client_geo(
     dev_asn = _parse_positive_int(lower_headers.get("x-23pass-dev-asn")) if allow_dev_headers else None
     if dev_asn is not None:
         asns.append(dev_asn)
-    elif provider == "none":
+    elif provider in ("none", "edge"):
         pass
     else:
         if provider == "cloudflare":
@@ -130,7 +136,130 @@ def _extract_client_geo(
             if parsed is not None and parsed not in asns:
                 asns.append(parsed)
 
-    return country, asns, geo_conflict
+    used_dev = bool(dev_country or dev_asn is not None)
+    return country, asns, geo_conflict, used_dev
+
+
+_PRIVATE_V4_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+_PRIVATE_V6_NETS = (
+    ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("ff00::/8"),
+)
+
+
+def _normalize_ip_to_geo_prefix(raw: Optional[str]) -> Optional[Tuple[str, str, bool]]:
+    """Returns (normalized_ip, /24_or_/48_prefix, is_private) or None."""
+    if not raw:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if "/" in s:
+        s = s.split("/", 1)[0].strip()
+    if s.startswith("[") and "]" in s:
+        s = s[1 : s.index("]")]
+    elif s.count(":") == 1 and "." in s:
+        s = s.split(":", 1)[0]
+    if "%" in s:
+        s = s.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address):
+        is_priv = any(addr in net for net in _PRIVATE_V4_NETS)
+        net24 = ipaddress.IPv4Network(f"{addr}/24", strict=False)
+        return str(addr), str(net24), is_priv
+    is_priv = any(addr in net for net in _PRIVATE_V6_NETS)
+    hi_int = int(addr) >> 80
+    h0 = (hi_int >> 32) & 0xFFFF
+    h1 = (hi_int >> 16) & 0xFFFF
+    h2 = hi_int & 0xFFFF
+    return str(addr), f"{h0:x}:{h1:x}:{h2:x}::/48", is_priv
+
+
+def _pick_rightmost_public_from_chain(header_val: Optional[str]) -> Optional[Tuple[str, str, bool]]:
+    if not header_val:
+        return None
+    fallback: Optional[Tuple[str, str, bool]] = None
+    for part in reversed(header_val.split(",")):
+        parsed = _normalize_ip_to_geo_prefix(part)
+        if parsed is None:
+            continue
+        if not parsed[2]:
+            return parsed
+        if fallback is None:
+            fallback = parsed
+    return fallback
+
+
+def _resolve_trusted_client_ip(
+    lower_headers: Dict[str, str],
+    peer_ip: Optional[str],
+    trusted_geo_provider: str,
+) -> Optional[Tuple[str, str, bool]]:
+    provider = (trusted_geo_provider or "auto").strip().lower()
+    parsed_peer = _normalize_ip_to_geo_prefix(peer_ip)
+
+    if provider == "cloudflare":
+        return (
+            _normalize_ip_to_geo_prefix(lower_headers.get("cf-connecting-ip"))
+            or parsed_peer
+            or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
+            or _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
+        )
+    if provider == "vercel":
+        return (
+            _pick_rightmost_public_from_chain(lower_headers.get("x-vercel-forwarded-for"))
+            or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
+            or _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
+            or parsed_peer
+        )
+    if provider == "cloudfront":
+        return (
+            _normalize_ip_to_geo_prefix(lower_headers.get("cloudfront-viewer-address"))
+            or _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
+            or parsed_peer
+        )
+    if provider == "gcp":
+        return (
+            _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
+            or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
+            or parsed_peer
+        )
+
+    # Unpinned origin ("auto", "edge", "none"): trust direct public peer_ip over client headers
+    if parsed_peer is not None:
+        if not parsed_peer[2]:
+            return parsed_peer
+        xff = _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
+        if xff is not None and not xff[2]:
+            return xff
+        real_ip = _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
+        if real_ip is not None and not real_ip[2]:
+            return real_ip
+        return parsed_peer
+
+    return (
+        _normalize_ip_to_geo_prefix(lower_headers.get("cf-connecting-ip"))
+        or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
+        or _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
+    )
 
 
 _UNSAFE_HOST_RE = re.compile(r"[\s/\\?#@]")
@@ -239,6 +368,10 @@ class Pass23Config:
     allow_insecure_local_cookie: bool = False
     trust_forwarded_host: bool = False
     trusted_geo_provider: str = "auto"
+    geo_lookup: bool = True
+    geo_lookup_timeout_seconds: float = 0.8
+    geo_cache_ttl_seconds: int = 900
+    geo_cache_max_entries: int = 4096
 
 
 @dataclass
@@ -368,9 +501,68 @@ class Pass23Guard:
         self.cookie_secret = (config.cookie_secret or config.secret_key).encode("utf-8")
         self._opener = opener
         self._lock = threading.Lock()
+        self._geo_lock = threading.Lock()
+        self._geo_cache: "OrderedDict[str, Tuple[str, Optional[int], bool, float]]" = OrderedDict()
         self._policy: Optional[Dict[str, Any]] = config.fallback_policy
         self._etag: Optional[str] = None
         self._fetched_at: float = time.time() if (config.local_only and config.fallback_policy) else 0.0
+
+    def _lookup_edge_geo(
+        self,
+        prefix: str,
+        policy: Dict[str, Any],
+    ) -> Optional[Tuple[str, Optional[int], bool]]:
+        geo_token = str(policy.get("geo_token") or "").strip()
+        if not geo_token:
+            return None
+
+        now = time.time()
+        with self._geo_lock:
+            cached = self._geo_cache.get(prefix)
+            if cached is not None:
+                if cached[3] > now:
+                    self._geo_cache.move_to_end(prefix)
+                    return cached[0], cached[1], cached[2]
+                del self._geo_cache[prefix]
+
+        origin = str(policy.get("auth_origin") or self.auth_origin).rstrip("/")
+        body = json.dumps({"prefix": prefix}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{origin}/api/v1/geo",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {geo_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        do_open = self._opener or urllib.request.urlopen
+        try:
+            with do_open(req, timeout=self.config.geo_lookup_timeout_seconds) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    return None
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        country = _read_valid_iso_country(data.get("country")) or "XX"
+        raw_asn = data.get("asn")
+        asn: Optional[int] = raw_asn if isinstance(raw_asn, int) and raw_asn > 0 else _parse_positive_int(str(raw_asn) if raw_asn is not None else None)
+        is_au_vpn = bool(data.get("is_au_vpn", False))
+
+        ttl = max(1, int(self.config.geo_cache_ttl_seconds))
+        max_entries = max(16, int(self.config.geo_cache_max_entries))
+        with self._geo_lock:
+            self._geo_cache[prefix] = (country, asn, is_au_vpn, time.time() + ttl)
+            self._geo_cache.move_to_end(prefix)
+            while len(self._geo_cache) > max_entries:
+                self._geo_cache.popitem(last=False)
+
+        return country, asn, is_au_vpn
 
     def _sign_cookie(self, claims: Dict[str, Any]) -> str:
         raw = json.dumps(claims, separators=(",", ":")).encode("utf-8")
@@ -419,6 +611,7 @@ class Pass23Guard:
             headers = {
                 "Authorization": f"Bearer {self.config.secret_key}",
                 "Accept": "application/json",
+                "X-23Pass-SDK": f"{SDK_NAME}/{SDK_VERSION}",
             }
             if self._etag:
                 headers["If-None-Match"] = self._etag
@@ -442,6 +635,81 @@ class Pass23Guard:
                 pass
             return self._policy
 
+    def _handle_signed_probe(
+        self,
+        lower_headers: Dict[str, str],
+        policy: Optional[Dict[str, Any]],
+    ) -> Optional[Tuple[int, List[Tuple[str, str]], bytes]]:
+        probe_header = (lower_headers.get("x-23pass-probe") or "").strip()
+        if not probe_header or not self.config.secret_key:
+            return None
+        parts = probe_header.split(".")
+        if len(parts) != 4 or parts[0] != "v1":
+            return None
+        ts_raw, nonce, sig_raw = parts[1], parts[2], parts[3]
+        if (
+            not ts_raw.isdigit()
+            or len(ts_raw) < 9
+            or len(ts_raw) > 12
+            or not _PROBE_NONCE_RE.match(nonce)
+            or not _PROBE_SIG_RE.match(sig_raw)
+        ):
+            return None
+        ts_sec = int(ts_raw)
+        if abs(int(time.time()) - ts_sec) > _PROBE_MAX_CLOCK_SKEW_SECONDS:
+            return None
+        expected_req_sig = base64.urlsafe_b64encode(
+            hmac.new(
+                self.config.secret_key.encode("utf-8"),
+                f"23pass-probe:v1:req:{ts_sec}:{nonce}".encode("utf-8"),
+                hashlib.sha256,
+            ).digest()
+        ).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(expected_req_sig, sig_raw):
+            return None
+
+        mode = str(policy.get("mode", "enforce")) if isinstance(policy, dict) else "unknown"
+        policy_etag = self._etag or ""
+        proof = base64.urlsafe_b64encode(
+            hmac.new(
+                self.config.secret_key.encode("utf-8"),
+                f"23pass-probe:v1:res:{ts_sec}:{nonce}:{self.config.site_key}:{mode}:{policy_etag}".encode("utf-8"),
+                hashlib.sha256,
+            ).digest()
+        ).decode("ascii").rstrip("=")
+
+        protected_routes = policy.get("protected_routes") if isinstance(policy, dict) else None
+        payload = {
+            "ok": True,
+            "probe_version": 1,
+            "nonce": nonce,
+            "sdk": SDK_NAME,
+            "sdk_version": SDK_VERSION,
+            "site_key": self.config.site_key,
+            "hostname": str(policy.get("hostname", "")) if isinstance(policy, dict) else "",
+            "status": str(policy.get("status", "active")) if isinstance(policy, dict) else "policy_unavailable",
+            "mode": mode,
+            "route_strategy": policy.get("route_strategy") if isinstance(policy, dict) else None,
+            "protected_routes_count": len(protected_routes) if isinstance(protected_routes, list) else 0,
+            "gate_policy": policy.get("gate_policy") if isinstance(policy, dict) else None,
+            "policy_etag": self._etag,
+            "policy_synced": bool(isinstance(policy, dict) and self._fetched_at > 0),
+            "local_only": bool(self.config.local_only),
+            "trusted_geo_provider": (self.config.trusted_geo_provider or "auto").strip().lower(),
+            "geo_lookup_enabled": bool(
+                self.config.geo_lookup
+                and not self.config.local_only
+                and isinstance(policy, dict)
+                and policy.get("geo_token")
+            ),
+            "proof": proof,
+        }
+        return (
+            200,
+            [("content-type", "application/json"), ("cache-control", "no-store")],
+            json.dumps(payload).encode("utf-8"),
+        )
+
     def evaluate(
         self,
         *,
@@ -452,18 +720,28 @@ class Pass23Guard:
         host: str,
         headers: Dict[str, str],
         body_bytes: bytes = b"",
+        peer_ip: Optional[str] = None,
     ) -> Tuple[Optional[Pass23RequestContext], Optional[Tuple[int, List[Tuple[str, str]], bytes]]]:
         lower_headers = {k.lower(): v for k, v in headers.items()}
         policy = self.sync_policy(force=False)
+        canonical = canonicalize_pathname(path)
+
+        # Authenticated 23Pass integration probe (unauthenticated/invalid probes silently fall through)
+        if method.upper() == "GET" and canonical == CALLBACK_PATH:
+            probe_resp = self._handle_signed_probe(lower_headers, policy)
+            if probe_resp is not None:
+                return None, probe_resp
+
         fail_open = (
             self.config.fail_open
             if self.config.fail_open is not None
             else bool((policy or {}).get("fail_open", False))
         )
-        country, asns, geo_conflict = _extract_client_geo(
+        provider = (self.config.trusted_geo_provider or "auto").strip().lower()
+        country, asns, geo_conflict, used_dev_geo = _extract_client_geo(
             lower_headers,
             self.config.allow_insecure_local_cookie,
-            self.config.trusted_geo_provider,
+            provider,
         )
         asn: Optional[int] = asns[0] if asns else None
 
@@ -484,7 +762,6 @@ class Pass23Guard:
             expected_host,
             self.config.trust_forwarded_host,
         )
-        canonical = canonicalize_pathname(path)
 
         if policy.get("status") == "disabled":
             return Pass23RequestContext(False, "unmatched_passthrough", country, asn, "disabled"), None
@@ -590,12 +867,8 @@ class Pass23Guard:
             if _match_pattern(canonical, str(bp)):
                 return Pass23RequestContext(False, "bypass_path", country, asn, route_label), None
 
-        client_ip = (
-            lower_headers.get("cf-connecting-ip")
-            or lower_headers.get("x-real-ip")
-            or (lower_headers.get("x-forwarded-for") or "").split(",")[0].strip()
-            or None
-        )
+        client_ip_info = _resolve_trusted_client_ip(lower_headers, peer_ip, provider)
+        client_ip = client_ip_info[0] if client_ip_info is not None else None
         if _is_ip_in_allowlist(client_ip, policy.get("ip_allowlist") or []):
             return Pass23RequestContext(False, "ip_allowlist", country, asn, route_label), None
 
@@ -604,10 +877,48 @@ class Pass23Guard:
             (matched_rule or {}).get("min_identity_strength") or policy.get("min_identity_strength"),
             "standard",
         )
+
+        # Authoritative Cloudflare-edge /api/v1/geo lookup (cached by /24 or /48 prefix)
+        resolved_country = country
+        resolved_geo_conflict = geo_conflict
+        resolved_asns = list(asns)
+        edge_is_au_vpn = False
+        block_au_vpns = bool(policy.get("block_au_vpns", True))
+        is_pinned_cdn = provider in ("cloudflare", "vercel", "cloudfront", "gcp")
+        geo_lookup_enabled = (
+            self.config.geo_lookup
+            and not self.config.local_only
+            and bool(str(policy.get("geo_token") or "").strip())
+        )
+        public_prefix = client_ip_info[1] if (client_ip_info is not None and not client_ip_info[2]) else None
+        needs_edge_lookup = (
+            geo_lookup_enabled
+            and not used_dev_geo
+            and provider != "none"
+            and public_prefix is not None
+            and (
+                provider in ("edge", "auto")
+                or (is_pinned_cdn and resolved_country == "AU" and block_au_vpns and len(resolved_asns) == 0)
+            )
+        )
+        if needs_edge_lookup and public_prefix is not None:
+            edge_hit = self._lookup_edge_geo(public_prefix, policy)
+            if edge_hit is not None:
+                edge_country, edge_asn, edge_vpn = edge_hit
+                if provider in ("edge", "auto"):
+                    resolved_country = edge_country
+                    resolved_geo_conflict = False
+                    resolved_asns = []
+                if edge_asn is not None and edge_asn not in resolved_asns:
+                    resolved_asns.append(edge_asn)
+                edge_is_au_vpn = edge_vpn
+            elif provider == "edge" or (provider == "auto" and not fail_open):
+                resolved_country = "XX"
+
         au_vpn_asns = set(int(x) for x in (policy.get("au_vpn_asns") or []))
-        matched_vpn_asn = next((a for a in asns if a in au_vpn_asns), None)
-        effective_asn = matched_vpn_asn if matched_vpn_asn is not None else asn
-        is_au_vpn = country == "AU" and bool(policy.get("block_au_vpns", True)) and (matched_vpn_asn is not None)
+        matched_vpn_asn = next((a for a in resolved_asns if a in au_vpn_asns), None)
+        effective_asn = matched_vpn_asn if matched_vpn_asn is not None else (resolved_asns[0] if resolved_asns else None)
+        is_au_vpn = resolved_country == "AU" and block_au_vpns and (edge_is_au_vpn or matched_vpn_asn is not None)
 
         # Check local cookie (<0.1 ms) with geo-jump revocation & monotonic strength enforcement
         cookie_hdr = lower_headers.get("cookie", "")
@@ -621,7 +932,7 @@ class Pass23Guard:
             claims = self._verify_cookie(raw_cookie, expected_host)
             if claims:
                 jumped = claims.get("country") == "AU" and (
-                    geo_conflict or (country not in ("XX", "AU")) or is_au_vpn
+                    resolved_geo_conflict or (resolved_country not in ("XX", "AU")) or is_au_vpn
                 )
                 claim_strength = _infer_claim_strength(claims.get("strength"), claims.get("lane"))
                 if not jumped and _satisfies_strength(claim_strength, required_strength):
@@ -639,16 +950,16 @@ class Pass23Guard:
                         None,
                     )
 
-        if gate_policy == "foreign_only" and not geo_conflict and country == "AU" and not is_au_vpn:
+        if gate_policy == "foreign_only" and not resolved_geo_conflict and resolved_country == "AU" and not is_au_vpn:
             return Pass23RequestContext(False, "domestic_fastpath", "AU", effective_asn, route_label), None
 
         if policy.get("mode") == "monitor":
-            return Pass23RequestContext(False, "monitor_would_gate", country, asn, route_label), None
+            return Pass23RequestContext(False, "monitor_would_gate", resolved_country, effective_asn, route_label), None
 
         full_url = f"{eff_scheme}://{eff_host}{path}" + (f"?{query_string}" if query_string else "")
         params_dict: Dict[str, str] = {"return_to": full_url, "site_key": self.config.site_key}
-        if country and country != "XX":
-            params_dict["country"] = country
+        if resolved_country and resolved_country != "XX":
+            params_dict["country"] = resolved_country
         params_dict["reason"] = (
             "au_vpn"
             if is_au_vpn

@@ -740,6 +740,225 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIn("api.example.com.au", body["verify_url"])
         self.assertNotIn("evil.example", body["verify_url"])
 
+    def test_edge_geo_lookup_and_peer_ip_anti_spoofing(self):
+        geo_token = "g1.eyJzayI6InBrX2xpdmVfcHlfZ2VvIn0.py-test-sig-123456"
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_edge_geo",
+            "hostname": "shop.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/checkout/*", "methods": ["GET"], "gate_policy": "foreign_only", "unauth_action": "redirect"},
+            ],
+            "gate_policy": "foreign_only",
+            "block_au_vpns": True,
+            "au_vpn_asns": [9009],
+            "geo_token": geo_token,
+            "auth_origin": "https://auth.23pass.com.au",
+        }
+        geo_calls = []
+
+        def fake_opener(req, timeout=2.5):
+            if req.full_url.endswith("/api/v1/policy"):
+                return _FakeResp(policy, headers={"ETag": '"py-geo-v1"'})
+            if req.full_url.endswith("/api/v1/geo"):
+                payload = json.loads(req.data.decode("utf-8"))
+                geo_calls.append((payload.get("prefix"), req.headers.get("Authorization")))
+                prefix = payload.get("prefix")
+                if prefix == "1.128.42.0/24":
+                    return _FakeResp({"prefix": prefix, "country": "AU", "asn": 1221, "is_au_vpn": False})
+                if prefix == "45.134.212.0/24":
+                    return _FakeResp({"prefix": prefix, "country": "AU", "asn": 9009, "is_au_vpn": True})
+                if prefix == "8.8.8.0/24":
+                    return _FakeResp({"prefix": prefix, "country": "US", "asn": 15169, "is_au_vpn": False})
+                return _FakeResp({"prefix": prefix, "country": "XX", "asn": None, "is_au_vpn": False})
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_edge_geo",
+                secret_key="sk_live_py_edge_geo",
+            ),
+            opener=fake_opener,
+        )
+
+        # 1. Bare server attacker forging CF-IPCountry: AU + CF-Connecting-IP: 1.128.42.10 -> peer_ip wins & blocks!
+        ctx, resp = guard.evaluate(
+            method="GET",
+            path="/checkout/start",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={
+                "CF-IPCountry": "AU",
+                "X-23Pass-CF-ASN": "1221",
+                "CF-Connecting-IP": "1.128.42.10",
+                "Accept": "text/html",
+            },
+            peer_ip="::ffff:8.8.8.8",
+        )
+        self.assertIsNone(ctx)
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp[0], 302)
+        self.assertEqual(geo_calls, [("8.8.8.0/24", f"Bearer {geo_token}")])
+
+        # 2. Private proxy peer_ip + attacker-prepended X-Forwarded-For -> rightmost public IP hits cache -> blocked!
+        ctx, resp = guard.evaluate(
+            method="GET",
+            path="/checkout/start",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={
+                "X-Forwarded-For": "1.128.42.10, 8.8.8.99",
+                "CF-IPCountry": "AU",
+                "Accept": "text/html",
+            },
+            peer_ip="10.0.0.2",
+        )
+        self.assertIsNone(ctx)
+        self.assertEqual(resp[0], 302)
+        self.assertEqual(len(geo_calls), 1)
+
+        # 3. Genuine AU Telstra visitor on bare server passes & caches /24 subnet
+        ctx, resp = guard.evaluate(
+            method="GET",
+            path="/checkout/start",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={"Accept": "text/html"},
+            peer_ip="1.128.42.19",
+        )
+        self.assertIsNone(resp)
+        self.assertEqual(ctx.decision, "domestic_fastpath")
+        self.assertEqual(ctx.asn, 1221)
+        self.assertEqual(len(geo_calls), 2)
+
+        # Second visitor in same /24 -> cache hit, 0 new network calls
+        ctx2, resp2 = guard.evaluate(
+            method="GET",
+            path="/checkout/start",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={"Accept": "text/html"},
+            peer_ip="1.128.42.200",
+        )
+        self.assertIsNone(resp2)
+        self.assertEqual(ctx2.decision, "domestic_fastpath")
+        self.assertEqual(len(geo_calls), 2)
+
+        # 4. Pinned Vercel CDN enriches missing AU VPN ASN and blocks AS9009
+        vercel_guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_edge_geo",
+                secret_key="sk_live_py_edge_geo",
+                trusted_geo_provider="vercel",
+            ),
+            opener=fake_opener,
+        )
+        ctx_vpn, resp_vpn = vercel_guard.evaluate(
+            method="GET",
+            path="/checkout/start",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={
+                "X-Vercel-IP-Country": "AU",
+                "X-Vercel-Forwarded-For": "45.134.212.7",
+                "Accept": "text/html",
+            },
+        )
+        self.assertIsNone(ctx_vpn)
+        self.assertEqual(resp_vpn[0], 302)
+        self.assertIn("reason=au_vpn", dict(resp_vpn[1])["location"])
+        self.assertEqual(len(geo_calls), 3)
+
+    def test_signed_integration_probe_and_forged_fallthrough(self):
+        import base64
+        import hashlib
+        import hmac
+        import time
+
+        secret = "sk_live_py_probe_secret_987654"
+        site_key = "pk_live_py_probe_site"
+        seen_sdk_headers = []
+
+        policy = {
+            "version": 1,
+            "site_key": site_key,
+            "hostname": "pyprobe.example.com.au",
+            "status": "active",
+            "mode": "monitor",
+            "route_strategy": "protect_listed",
+            "protected_routes": [{"pattern": "/admin/*", "methods": [], "unauth_action": "auto"}],
+            "gate_policy": "foreign_only",
+            "fail_open": False,
+        }
+
+        def fake_opener(req, timeout=2.0):
+            seen_sdk_headers.append(req.get_header("X-23pass-sdk"))
+            return _FakeResp(policy, headers={"ETag": '"py-etag-1"'})
+
+        guard = Pass23Guard(
+            Pass23Config(site_key=site_key, secret_key=secret),
+            opener=fake_opener,
+        )
+
+        ts = int(time.time())
+        nonce = "py_probe_nonce_1234567890"
+        good_sig = base64.urlsafe_b64encode(
+            hmac.new(secret.encode("utf-8"), f"23pass-probe:v1:req:{ts}:{nonce}".encode("utf-8"), hashlib.sha256).digest()
+        ).decode("ascii").rstrip("=")
+        bad_sig = base64.urlsafe_b64encode(
+            hmac.new(b"wrong_secret", f"23pass-probe:v1:req:{ts}:{nonce}".encode("utf-8"), hashlib.sha256).digest()
+        ).decode("ascii").rstrip("=")
+
+        # Forged probe falls through to normal 403 callback handling
+        ctx_bad, resp_bad = guard.evaluate(
+            method="GET",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="pyprobe.example.com.au",
+            headers={"X-23Pass-Probe": f"v1.{ts}.{nonce}.{bad_sig}"},
+        )
+        self.assertIsNone(ctx_bad)
+        self.assertIsNotNone(resp_bad)
+        self.assertEqual(resp_bad[0], 403)
+        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.1.0")
+
+        # Valid probe returns 200 with HMAC proof
+        ctx_ok, resp_ok = guard.evaluate(
+            method="GET",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="pyprobe.example.com.au",
+            headers={"X-23Pass-Probe": f"v1.{ts}.{nonce}.{good_sig}"},
+        )
+        self.assertIsNone(ctx_ok)
+        self.assertIsNotNone(resp_ok)
+        self.assertEqual(resp_ok[0], 200)
+        body = json.loads(resp_ok[2].decode("utf-8"))
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sdk"], "pass23-python")
+        self.assertEqual(body["site_key"], site_key)
+        self.assertEqual(body["mode"], "monitor")
+        self.assertEqual(body["policy_etag"], '"py-etag-1"')
+        self.assertTrue(body["policy_synced"])
+        expected_proof = base64.urlsafe_b64encode(
+            hmac.new(
+                secret.encode("utf-8"),
+                f'23pass-probe:v1:res:{ts}:{nonce}:{site_key}:monitor:"py-etag-1"'.encode("utf-8"),
+                hashlib.sha256,
+            ).digest()
+        ).decode("ascii").rstrip("=")
+        self.assertEqual(body["proof"], expected_proof)
+
 
 if __name__ == "__main__":
     unittest.main()

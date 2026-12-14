@@ -33,6 +33,13 @@ class Pass23ASGIMiddleware:
                     break
             body = b"".join(chunks)
 
+        client_tuple = scope.get("client")
+        peer_ip = (
+            str(client_tuple[0])
+            if isinstance(client_tuple, (tuple, list)) and len(client_tuple) > 0 and client_tuple[0]
+            else None
+        )
+
         ctx, response = self.guard.evaluate(
             method=method,
             path=path,
@@ -41,6 +48,7 @@ class Pass23ASGIMiddleware:
             host=host,
             headers=headers,
             body_bytes=body,
+            peer_ip=peer_ip,
         )
 
         if response is not None:
@@ -89,6 +97,8 @@ class Pass23WSGIMiddleware:
             except Exception:
                 body = b""
 
+        peer_ip = str(environ.get("REMOTE_ADDR") or "").strip() or None
+
         ctx, response = self.guard.evaluate(
             method=method,
             path=path,
@@ -97,6 +107,7 @@ class Pass23WSGIMiddleware:
             host=host,
             headers=headers,
             body_bytes=body,
+            peer_ip=peer_ip,
         )
 
         if response is not None:

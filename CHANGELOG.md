@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.0 — 2026-12-14
+
+- Added privacy-preserving `/24` (IPv4) & `/48` (IPv6) edge regional & AU VPN subnet caching with thread-safe LRU cache and real peer IP anti-spoofing across ASGI and WSGI middlewares.
+- Added HMAC-SHA256 authenticated integration probe support (`X-23Pass-Probe` on `GET /__23pass/callback`) for zero-fingerprint cryptographic verification from the 23Pass Dashboard Status tab.
+- Added `X-23Pass-SDK` client header on `GET /api/v1/policy` syncs for live Dashboard Status telemetry.
+
 ## 2.0.0 — 2026-12-14
 
 - Initial open-source release of `pass23` (MIT License).
