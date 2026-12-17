@@ -16,20 +16,142 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-DEFAULT_AUTH_ORIGIN = "https://auth.23pass.com.au"
+DEFAULT_AUTH_ORIGIN = "https://auth.23pass.com"
 SDK_NAME = "pass23-python"
-SDK_VERSION = "2.1.0"
+SDK_VERSION = "2.2.0"
 SESSION_COOKIE_NAME = "__Host-23pass_session"
 DEV_SESSION_COOKIE_NAME = "23pass_session"
 CALLBACK_PATH = "/__23pass/callback"
+DEFAULT_ACTION_SESSION_TTL_SECONDS = 900  # 15-minute step-up window when session_ttl_days = 0
+MIN_ACTION_SESSION_TTL_SECONDS = 60
+MAX_ACTION_SESSION_TTL_SECONDS = 3600
 _PROBE_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _PROBE_SIG_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 _PROBE_MAX_CLOCK_SKEW_SECONDS = 300
 _INTERACTIVE_SESSION_LANES = frozenset(
     {"default_id_sms", "default_id_bank", "lite_sms", "lite_bank", "strong_id_sms_bank"}
 )
+_BREAK_GLASS_SESSION_LANES = frozenset({"break_glass_id", "break_glass_unverified"})
 _LITE_SESSION_LANES = frozenset({"lite_sms", "lite_bank"})
 _KYC_STRENGTH_RANK: Dict[str, int] = {"lite": 1, "standard": 2, "strong": 3}
+_AGE_SCOPE_RE = re.compile(r"^age:([1-9]\d{0,2})\+$")
+_DECLARED_AGE_SCOPE_RE = re.compile(r"^age_declared:([1-9]\d{0,2})\+$")
+
+
+def _parse_age_scope(raw: Any) -> Optional[int]:
+    if not isinstance(raw, str):
+        return None
+    m = _AGE_SCOPE_RE.match(raw.strip())
+    if not m:
+        return None
+    age = int(m.group(1))
+    return age if 1 <= age <= 120 else None
+
+
+def _parse_declared_age_scope(raw: Any) -> Optional[int]:
+    if not isinstance(raw, str):
+        return None
+    m = _DECLARED_AGE_SCOPE_RE.match(raw.strip())
+    if not m:
+        return None
+    age = int(m.group(1))
+    return age if 1 <= age <= 120 else None
+
+
+def _parse_min_age(raw: Any) -> Optional[int]:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int) and 1 <= raw <= 120:
+        return raw
+    return None
+
+
+def _resolve_route_required_scopes(
+    policy: Dict[str, Any],
+    matched_rule: Optional[Dict[str, Any]],
+    age_require_id: bool = False,
+    base_strength: str = "standard",
+) -> Tuple[List[str], Optional[int]]:
+    non_age: List[str] = []
+    explicit_verified_rule_age: Optional[int] = None
+    explicit_declared_rule_age: Optional[int] = None
+    raw_rule_scopes = (matched_rule or {}).get("required_scopes")
+    if isinstance(raw_rule_scopes, list):
+        for item in raw_rule_scopes:
+            if not isinstance(item, str):
+                continue
+            clean = item.strip()
+            if not clean:
+                continue
+            parsed_verified = _parse_age_scope(clean)
+            if parsed_verified is not None:
+                if explicit_verified_rule_age is None or parsed_verified > explicit_verified_rule_age:
+                    explicit_verified_rule_age = parsed_verified
+                continue
+            parsed_declared = _parse_declared_age_scope(clean)
+            if parsed_declared is not None:
+                if explicit_declared_rule_age is None or parsed_declared > explicit_declared_rule_age:
+                    explicit_declared_rule_age = parsed_declared
+                continue
+            if clean not in non_age:
+                non_age.append(clean)
+
+    if explicit_verified_rule_age is not None and explicit_declared_rule_age is not None:
+        explicit_any_rule_age: Optional[int] = max(explicit_verified_rule_age, explicit_declared_rule_age)
+    else:
+        explicit_any_rule_age = explicit_verified_rule_age if explicit_verified_rule_age is not None else explicit_declared_rule_age
+
+    effective_min_age: Optional[int] = None
+    rule_has_min_age = isinstance(matched_rule, dict) and "min_age" in matched_rule
+    rule_min_age = _parse_min_age((matched_rule or {}).get("min_age"))
+    site_min_age = _parse_min_age(policy.get("min_age"))
+
+    if rule_min_age is not None:
+        effective_min_age = max(rule_min_age, explicit_any_rule_age) if explicit_any_rule_age is not None else rule_min_age
+    elif rule_has_min_age and (matched_rule or {}).get("min_age") is None:
+        effective_min_age = explicit_any_rule_age
+    elif explicit_any_rule_age is not None:
+        effective_min_age = explicit_any_rule_age
+    elif site_min_age is not None:
+        effective_min_age = site_min_age
+
+    scopes = list(non_age)
+    if effective_min_age is not None:
+        use_declared = (not age_require_id) and (base_strength == "lite") and (explicit_verified_rule_age is None)
+        scopes.append(f"age_declared:{effective_min_age}+" if use_declared else f"age:{effective_min_age}+")
+    return scopes, effective_min_age
+
+
+def _find_missing_scopes(granted: List[str], required: List[str]) -> List[str]:
+    if not required:
+        return []
+    granted_set = {s.strip() for s in granted if isinstance(s, str)}
+    max_granted_age: Optional[int] = None
+    max_declared_age: Optional[int] = None
+    for s in granted:
+        age_v = _parse_age_scope(s)
+        if age_v is not None:
+            if max_granted_age is None or age_v > max_granted_age:
+                max_granted_age = age_v
+            if max_declared_age is None or age_v > max_declared_age:
+                max_declared_age = age_v
+        else:
+            age_d = _parse_declared_age_scope(s)
+            if age_d is not None and (max_declared_age is None or age_d > max_declared_age):
+                max_declared_age = age_d
+    missing: List[str] = []
+    for req in required:
+        req_verified = _parse_age_scope(req)
+        req_declared = _parse_declared_age_scope(req) if req_verified is None else None
+        if req_verified is not None:
+            ok = max_granted_age is not None and max_granted_age >= req_verified
+        elif req_declared is not None:
+            ok = max_declared_age is not None and max_declared_age >= req_declared
+        else:
+            ok = req in granted_set
+        if not ok and req not in missing:
+            missing.append(req)
+    return missing
 
 
 def _normalize_strength(raw: Any, fallback: str = "standard") -> str:
@@ -360,6 +482,7 @@ class Pass23Config:
     auth_origin: str = DEFAULT_AUTH_ORIGIN
     cookie_secret: Optional[str] = None
     session_days: Optional[int] = None
+    action_session_ttl_seconds: int = DEFAULT_ACTION_SESSION_TTL_SECONDS
     fail_open: Optional[bool] = None
     policy_sync_interval_seconds: int = 60
     timeout_seconds: float = 2.5
@@ -383,8 +506,13 @@ class Pass23VerifyResult:
     site_key: Optional[str] = None
     user_id: Optional[str] = None
     country: Optional[str] = None
+    kyc_verified: Optional[bool] = None
     kyc_lane: Optional[str] = None
     kyc_strength: Optional[str] = None
+    scopes: Optional[List[str]] = None
+    session_max_age: Optional[int] = None
+    allowed_routes: Optional[List[str]] = None
+    break_glass_code: Optional[str] = None
     token_use: Optional[str] = None
     jti: Optional[str] = None
     expires_at: Optional[str] = None
@@ -399,7 +527,9 @@ class Pass23RequestContext:
     route: str
     lane: Optional[str] = None
     strength: Optional[str] = None
+    scopes: Optional[List[str]] = None
     user_id: Optional[str] = None
+    break_glass_code: Optional[str] = None
 
 
 def canonicalize_pathname(raw_path: str) -> str:
@@ -476,6 +606,24 @@ def verify_token(
     except Exception as exc:
         return Pass23VerifyResult(valid=False, code="network_error", error=str(exc))
 
+    raw_scopes = data.get("scopes")
+    clean_scopes = (
+        [s.strip() for s in raw_scopes if isinstance(s, str) and s.strip()]
+        if isinstance(raw_scopes, list)
+        else None
+    )
+    raw_allowed_routes = data.get("allowed_routes")
+    clean_allowed_routes = (
+        [r.strip() for r in raw_allowed_routes if isinstance(r, str) and r.strip().startswith("/")]
+        if isinstance(raw_allowed_routes, list)
+        else None
+    )
+    raw_max_age = data.get("session_max_age")
+    clean_max_age = (
+        int(raw_max_age)
+        if isinstance(raw_max_age, int) and not isinstance(raw_max_age, bool) and 60 <= raw_max_age <= 86400
+        else None
+    )
     return Pass23VerifyResult(
         valid=bool(data.get("valid")),
         error=data.get("error"),
@@ -484,8 +632,13 @@ def verify_token(
         site_key=data.get("site_key"),
         user_id=data.get("user_id"),
         country=data.get("country"),
+        kyc_verified=data.get("kyc_verified") if isinstance(data.get("kyc_verified"), bool) else None,
         kyc_lane=data.get("kyc_lane"),
         kyc_strength=data.get("kyc_strength"),
+        scopes=clean_scopes,
+        session_max_age=clean_max_age,
+        allowed_routes=clean_allowed_routes,
+        break_glass_code=data.get("break_glass_code") if isinstance(data.get("break_glass_code"), str) else None,
         token_use=data.get("token_use"),
         jti=data.get("jti"),
         expires_at=data.get("expires_at"),
@@ -590,8 +743,14 @@ class Pass23Guard:
         if claims.get("aud") != expected_host:
             return None
         lane = claims.get("lane")
-        if lane not in _INTERACTIVE_SESSION_LANES:
+        if lane not in _INTERACTIVE_SESSION_LANES and lane not in _BREAK_GLASS_SESSION_LANES:
             return None
+        if lane in _BREAK_GLASS_SESSION_LANES:
+            routes = claims.get("allowed_routes")
+            if not isinstance(routes, list) or not any(isinstance(r, str) and r.startswith("/") for r in routes):
+                return None
+            if int(claims.get("exp", 0)) - int(claims.get("iat", 0)) > 86460:
+                return None
         strength = claims.get("strength")
         if lane in _LITE_SESSION_LANES and strength is not None and strength != "lite":
             return None
@@ -802,7 +961,8 @@ class Pass23Guard:
                     [("content-type", "application/json"), ("cache-control", "no-store")],
                     json.dumps({"error": res.error or "Invalid 23Pass token", "code": res.code}).encode("utf-8"),
                 )
-            if res.kyc_lane not in _INTERACTIVE_SESSION_LANES or res.token_use == "sdk_action":
+            is_break_glass = res.kyc_lane in _BREAK_GLASS_SESSION_LANES
+            if (res.kyc_lane not in _INTERACTIVE_SESSION_LANES and not is_break_glass) or res.token_use == "sdk_action":
                 return None, (
                     403,
                     [("content-type", "application/json"), ("cache-control", "no-store")],
@@ -814,8 +974,45 @@ class Pass23Guard:
                     ).encode("utf-8"),
                 )
 
-            days = max(1, min(90, int(self.config.session_days or policy.get("session_ttl_days", 30))))
-            max_age = days * 86400
+            if is_break_glass:
+                if (
+                    res.session_max_age is None
+                    or res.session_max_age < 60
+                    or res.session_max_age > 86400
+                    or not res.allowed_routes
+                ):
+                    return None, (
+                        403,
+                        [("content-type", "application/json"), ("cache-control", "no-store")],
+                        json.dumps(
+                            {
+                                "error": "Break-glass handoff token missing valid session_max_age or allowed_routes",
+                                "code": "invalid_break_glass_claims",
+                            }
+                        ).encode("utf-8"),
+                    )
+
+            raw_configured_days = (
+                self.config.session_days
+                if self.config.session_days is not None
+                else policy.get("session_ttl_days", 30)
+            )
+            configured_days = max(0, min(90, int(raw_configured_days)))
+            is_action_only = (not is_break_glass) and configured_days == 0
+            action_ttl = max(
+                MIN_ACTION_SESSION_TTL_SECONDS,
+                min(MAX_ACTION_SESSION_TTL_SECONDS, int(self.config.action_session_ttl_seconds)),
+            )
+            default_max_age = action_ttl if is_action_only else max(1, configured_days) * 86400
+            max_age = (
+                max(60, min(86400, int(res.session_max_age)))
+                if is_break_glass and res.session_max_age is not None
+                else (
+                    min(default_max_age, int(res.session_max_age))
+                    if res.session_max_age is not None and res.session_max_age >= 60
+                    else default_max_age
+                )
+            )
             session_strength = (
                 "lite"
                 if res.kyc_lane in _LITE_SESSION_LANES
@@ -825,23 +1022,104 @@ class Pass23Guard:
                     else _normalize_strength(res.kyc_strength, "standard")
                 )
             )
-            sealed = self._sign_cookie(
-                {
-                    "sub": res.user_id or "verified",
-                    "aud": expected_host,
-                    "country": res.country or "AU",
-                    "lane": res.kyc_lane,
-                    "strength": session_strength,
-                    "exp": int(time.time()) + max_age,
-                }
+            cb_country = country
+            cb_geo_conflict = geo_conflict
+            cb_asns = list(asns)
+            cb_edge_is_au_vpn = False
+            cb_block_au_vpns = bool(policy.get("block_au_vpns", True))
+            cb_client_ip_info = _resolve_trusted_client_ip(lower_headers, peer_ip, provider)
+            cb_public_prefix = (
+                cb_client_ip_info[1]
+                if (cb_client_ip_info is not None and not cb_client_ip_info[2])
+                else None
             )
+            cb_geo_lookup_enabled = (
+                self.config.geo_lookup
+                and not self.config.local_only
+                and bool(str(policy.get("geo_token") or "").strip())
+            )
+            cb_is_pinned_cdn = provider in ("cloudflare", "vercel", "cloudfront", "gcp")
+            if (
+                cb_geo_lookup_enabled
+                and not used_dev_geo
+                and provider != "none"
+                and cb_public_prefix is not None
+                and (
+                    provider in ("edge", "auto")
+                    or (cb_is_pinned_cdn and cb_country == "AU" and cb_block_au_vpns and len(cb_asns) == 0)
+                )
+            ):
+                cb_edge_hit = self._lookup_edge_geo(cb_public_prefix, policy)
+                if cb_edge_hit is not None:
+                    e_country, e_asn, e_vpn = cb_edge_hit
+                    if provider in ("edge", "auto"):
+                        cb_country = e_country
+                        cb_geo_conflict = False
+                        cb_asns = []
+                    if e_asn is not None and e_asn not in cb_asns:
+                        cb_asns.append(e_asn)
+                    cb_edge_is_au_vpn = e_vpn
+            cb_au_vpn_asns = set(int(x) for x in (policy.get("au_vpn_asns") or []))
+            cb_is_au_vpn = cb_country == "AU" and cb_block_au_vpns and (
+                cb_edge_is_au_vpn or any(a in cb_au_vpn_asns for a in cb_asns)
+            )
+            now_ts = int(time.time())
+            cookie_payload: Dict[str, Any] = {
+                "sub": res.user_id or "verified",
+                "aud": expected_host,
+                "country": res.country or "AU",
+                "lane": res.kyc_lane,
+                "strength": session_strength,
+                "iat": now_ts,
+                "exp": now_ts + max_age,
+            }
+            if res.scopes and res.kyc_lane != "break_glass_unverified":
+                cookie_payload["scopes"] = list(res.scopes)
+            if is_break_glass:
+                cookie_payload["session_max_age"] = max_age
+                cookie_payload["allowed_routes"] = list(res.allowed_routes or [])
+                if res.break_glass_code:
+                    cookie_payload["break_glass_code"] = res.break_glass_code
+            if not cb_geo_conflict and cb_country and cb_country != "XX" and len(cb_country) == 2:
+                cookie_payload["session_country"] = cb_country
+                if cb_country == "AU" and cb_is_au_vpn:
+                    cookie_payload["session_au_vpn"] = True
+            sealed = self._sign_cookie(cookie_payload)
+            accept_hdr = lower_headers.get("accept", "").lower()
+            token_mode_hdr = lower_headers.get("x-23pass-token-mode", "").strip().lower()
+            wants_token_json = token_mode_hdr in ("header", "token", "json") or (
+                "application/json" in accept_hdr and "text/html" not in accept_hdr
+            )
+            if wants_token_json:
+                expires_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(cookie_payload["exp"])))
+                return None, (
+                    200,
+                    [("content-type", "application/json"), ("cache-control", "no-store")],
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "token_type": "23pass",
+                            "header": "X-23Pass-Token",
+                            "session_token": sealed,
+                            "expires_at": expires_iso,
+                            "user_id": cookie_payload["sub"],
+                            "kyc_lane": cookie_payload["lane"],
+                            "kyc_strength": cookie_payload["strength"],
+                            "country": cookie_payload.get("session_country") or cookie_payload["country"],
+                        }
+                    ).encode("utf-8"),
+                )
             is_local = self.config.allow_insecure_local_cookie or (
                 eff_scheme == "http" and _is_local_hostname(eff_host)
             )
             cookie_name = DEV_SESSION_COOKIE_NAME if is_local else SESSION_COOKIE_NAME
-            cookie = f"{cookie_name}={sealed}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax"
+            cookie_parts = [f"{cookie_name}={sealed}", "Path=/"]
+            if not is_action_only:
+                cookie_parts.append(f"Max-Age={max_age}")
+            cookie_parts.extend(["HttpOnly", "SameSite=Lax"])
             if not is_local:
-                cookie += "; Secure"
+                cookie_parts.append("Secure")
+            cookie = "; ".join(cookie_parts)
             return None, (
                 303 if method.upper() == "POST" else 302,
                 [("location", next_path), ("set-cookie", cookie), ("cache-control", "no-store")],
@@ -873,9 +1151,21 @@ class Pass23Guard:
             return Pass23RequestContext(False, "ip_allowlist", country, asn, route_label), None
 
         gate_policy = (matched_rule or {}).get("gate_policy") or policy.get("gate_policy", "foreign_only")
-        required_strength = _normalize_strength(
+        age_require_id = bool(policy.get("age_require_id", False))
+        raw_required_strength = _normalize_strength(
             (matched_rule or {}).get("min_identity_strength") or policy.get("min_identity_strength"),
             "standard",
+        )
+        base_strength = "standard" if (age_require_id and raw_required_strength == "lite") else raw_required_strength
+        required_scopes, required_min_age = _resolve_route_required_scopes(
+            policy, matched_rule, age_require_id=age_require_id, base_strength=base_strength
+        )
+        requires_id_for_scopes = any(
+            (_parse_age_scope(s) is not None) or s.startswith("au_state:") or s == "bank:name_matched"
+            for s in required_scopes
+        )
+        required_strength = (
+            "standard" if (requires_id_for_scopes and base_strength == "lite") else base_strength
         )
 
         # Authoritative Cloudflare-edge /api/v1/geo lookup (cached by /24 or /48 prefix)
@@ -920,37 +1210,168 @@ class Pass23Guard:
         effective_asn = matched_vpn_asn if matched_vpn_asn is not None else (resolved_asns[0] if resolved_asns else None)
         is_au_vpn = resolved_country == "AU" and block_au_vpns and (edge_is_au_vpn or matched_vpn_asn is not None)
 
-        # Check local cookie (<0.1 ms) with geo-jump revocation & monotonic strength enforcement
+        # Check local header token (`X-23Pass-Token` / `Authorization: Bearer v2py.`) or cookie (<0.1 ms)
+        # with identical geo-jump revocation & monotonic strength enforcement
+        header_token = lower_headers.get("x-23pass-token", "").strip()
+        if not header_token:
+            auth_hdr = lower_headers.get("authorization", "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                cand = auth_hdr[7:].strip()
+                if cand.startswith("v2py."):
+                    header_token = cand
+
         cookie_hdr = lower_headers.get("cookie", "")
         cookies: Dict[str, str] = {}
         for part in cookie_hdr.split(";"):
             if "=" in part:
                 k, v = part.split("=", 1)
                 cookies[k.strip()] = v.strip()
-        raw_cookie = cookies.get(SESSION_COOKIE_NAME) or cookies.get(DEV_SESSION_COOKIE_NAME)
+        allow_dev_cookie = self.config.allow_insecure_local_cookie or (
+            eff_scheme == "http" and _is_local_hostname(eff_host)
+        )
+        raw_cookie = cookies.get(SESSION_COOKIE_NAME) or (
+            cookies.get(DEV_SESSION_COOKIE_NAME) if allow_dev_cookie else None
+        )
+
+        candidates: List[Tuple[str, str]] = []
+        if header_token:
+            candidates.append((header_token, "verified_token"))
         if raw_cookie:
-            claims = self._verify_cookie(raw_cookie, expected_host)
+            candidates.append((raw_cookie, "verified_cookie"))
+
+        revoked_users = policy.get("revoked_users")
+        revoked_map = revoked_users if isinstance(revoked_users, dict) else {}
+        clear_cookie_headers: List[Tuple[str, str]] = []
+        missing_scopes_from_session: List[str] = []
+
+        for raw_session, decision_label in candidates:
+            claims = self._verify_cookie(raw_session, expected_host)
             if claims:
-                jumped = claims.get("country") == "AU" and (
-                    resolved_geo_conflict or (resolved_country not in ("XX", "AU")) or is_au_vpn
-                )
-                claim_strength = _infer_claim_strength(claims.get("strength"), claims.get("lane"))
-                if not jumped and _satisfies_strength(claim_strength, required_strength):
+                claim_sub = str(claims.get("sub") or "")
+                raw_revoked_at = revoked_map.get(claim_sub) if claim_sub else None
+                if isinstance(raw_revoked_at, (int, float)) and int(raw_revoked_at) > 0:
+                    claim_iat = int(claims.get("iat") or 0)
+                    if claim_iat <= int(raw_revoked_at):
+                        if decision_label == "verified_cookie":
+                            if SESSION_COOKIE_NAME in cookies:
+                                clear_cookie_headers.append(
+                                    (
+                                        "set-cookie",
+                                        f"{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure",
+                                    )
+                                )
+                            if DEV_SESSION_COOKIE_NAME in cookies:
+                                clear_cookie_headers.append(
+                                    (
+                                        "set-cookie",
+                                        f"{DEV_SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+                                    )
+                                )
+                        continue
+                bound_country = str(claims.get("session_country") or claims.get("country") or "AU")
+                bound_on_au_vpn = claims.get("session_au_vpn") is True
+                if resolved_geo_conflict:
+                    jumped = True
+                elif bound_country == "AU":
+                    jumped = (resolved_country not in ("XX", "AU")) or (not bound_on_au_vpn and is_au_vpn)
+                else:
+                    jumped = (
+                        bound_country != "XX"
+                        and resolved_country != "XX"
+                        and resolved_country != bound_country
+                        and not (resolved_country == "AU" and not is_au_vpn)
+                    )
+                claim_lane = str(claims.get("lane", "default_id_sms"))
+                if claim_lane in _BREAK_GLASS_SESSION_LANES:
+                    if jumped:
+                        continue
+                    raw_allowed = claims.get("allowed_routes")
+                    allowed_routes = (
+                        [r.strip() for r in raw_allowed if isinstance(r, str) and r.strip().startswith("/")]
+                        if isinstance(raw_allowed, list)
+                        else []
+                    )
+                    if not allowed_routes or not any(_match_pattern(canonical, pat) for pat in allowed_routes):
+                        continue
+                    bg_code = claims.get("break_glass_code")
+                    bg_code_str = str(bg_code) if isinstance(bg_code, str) and bg_code.strip() else None
+                    if claim_lane == "break_glass_unverified":
+                        if required_scopes:
+                            missing_scopes_from_session = list(required_scopes)
+                            continue
+                        return (
+                            Pass23RequestContext(
+                                verified=False,
+                                decision="break_glass_unverified",
+                                country=resolved_country if resolved_country != "XX" else str(claims.get("country", "AU")),
+                                asn=effective_asn,
+                                route=route_label,
+                                lane="break_glass_unverified",
+                                user_id=str(claims.get("sub", "")),
+                                break_glass_code=bg_code_str,
+                            ),
+                            None,
+                        )
+                    raw_claim_scopes = claims.get("scopes")
+                    claim_scopes = (
+                        [s.strip() for s in raw_claim_scopes if isinstance(s, str) and s.strip()]
+                        if isinstance(raw_claim_scopes, list)
+                        else []
+                    )
+                    missing_for_route = _find_missing_scopes(claim_scopes, required_scopes)
+                    if missing_for_route:
+                        missing_scopes_from_session = missing_for_route
+                        continue
+                    claim_strength = _normalize_strength(claims.get("strength"), "standard")
                     return (
                         Pass23RequestContext(
                             verified=True,
-                            decision="verified_cookie",
-                            country=str(claims.get("country", "AU")),
+                            decision="break_glass_id",
+                            country=resolved_country if resolved_country != "XX" else str(claims.get("country", "AU")),
+                            asn=effective_asn,
+                            route=route_label,
+                            lane="break_glass_id",
+                            strength=claim_strength,
+                            scopes=claim_scopes if claim_scopes else None,
+                            user_id=str(claims.get("sub", "")),
+                            break_glass_code=bg_code_str,
+                        ),
+                        None,
+                    )
+
+                claim_strength = _infer_claim_strength(claims.get("strength"), claims.get("lane"))
+                raw_claim_scopes = claims.get("scopes")
+                claim_scopes = (
+                    [s.strip() for s in raw_claim_scopes if isinstance(s, str) and s.strip()]
+                    if isinstance(raw_claim_scopes, list)
+                    else []
+                )
+                missing_for_route = _find_missing_scopes(claim_scopes, required_scopes)
+                if missing_for_route:
+                    missing_scopes_from_session = missing_for_route
+                if not jumped and _satisfies_strength(claim_strength, required_strength) and not missing_for_route:
+                    return (
+                        Pass23RequestContext(
+                            verified=True,
+                            decision=decision_label,
+                            country=resolved_country if resolved_country != "XX" else str(claims.get("country", "AU")),
                             asn=effective_asn,
                             route=route_label,
                             lane=str(claims.get("lane", "default_id_sms")),
                             strength=claim_strength,
+                            scopes=claim_scopes if claim_scopes else None,
                             user_id=str(claims.get("sub", "")),
                         ),
                         None,
                     )
 
-        if gate_policy == "foreign_only" and not resolved_geo_conflict and resolved_country == "AU" and not is_au_vpn:
+        if (
+            gate_policy == "foreign_only"
+            and not required_scopes
+            and not resolved_geo_conflict
+            and resolved_country == "AU"
+            and not is_au_vpn
+        ):
             return Pass23RequestContext(False, "domestic_fastpath", "AU", effective_asn, route_label), None
 
         if policy.get("mode") == "monitor":
@@ -960,10 +1381,16 @@ class Pass23Guard:
         params_dict: Dict[str, str] = {"return_to": full_url, "site_key": self.config.site_key}
         if resolved_country and resolved_country != "XX":
             params_dict["country"] = resolved_country
+        if required_scopes:
+            params_dict["required_scopes"] = ",".join(required_scopes)
         params_dict["reason"] = (
-            "au_vpn"
-            if is_au_vpn
-            else ("all_traffic" if gate_policy == "all_traffic" else "foreign_ip")
+            "scope_required"
+            if (missing_scopes_from_session or required_scopes)
+            else (
+                "all_traffic"
+                if gate_policy == "all_traffic"
+                else ("au_vpn" if is_au_vpn else "foreign_ip")
+            )
         )
         params = urllib.parse.urlencode(params_dict)
         verify_url = f"{self.auth_origin}/verify?{params}"
@@ -972,17 +1399,22 @@ class Pass23Guard:
         is_nav = method.upper() in ("GET", "HEAD") and "text/html" in accept
         unauth_action = (matched_rule or {}).get("unauth_action", "auto")
         if unauth_action == "redirect" or (unauth_action == "auto" and is_nav):
-            return None, (302, [("location", verify_url), ("cache-control", "no-store")], b"")
+            return None, (302, [("location", verify_url), ("cache-control", "no-store"), *clear_cookie_headers], b"")
 
         status = 403 if unauth_action == "block_403" else 401
+        err_body: Dict[str, Any] = {
+            "error": "23pass_scope_required" if missing_scopes_from_session else "23pass_verification_required",
+            "verify_url": verify_url,
+            "route": route_label,
+        }
+        if required_scopes:
+            err_body["required_scopes"] = required_scopes
+        if required_min_age is not None:
+            err_body["required_min_age"] = required_min_age
+        if missing_scopes_from_session:
+            err_body["missing_scopes"] = missing_scopes_from_session
         return None, (
             status,
-            [("content-type", "application/json"), ("cache-control", "no-store")],
-            json.dumps(
-                {
-                    "error": "23pass_verification_required",
-                    "verify_url": verify_url,
-                    "route": route_label,
-                }
-            ).encode("utf-8"),
+            [("content-type", "application/json"), ("cache-control", "no-store"), *clear_cookie_headers],
+            json.dumps(err_body).encode("utf-8"),
         )

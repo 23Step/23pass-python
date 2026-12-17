@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.0 — 2026-12-17
+
+- Added zero-dependency **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE `S256`) helpers: `generate_pkce_pair()`, `build_login_url()`, `create_login_request()`, `exchange_login_code()`, and `fetch_login_userinfo()`.
+- Migrated default `DEFAULT_AUTH_ORIGIN` to `https://auth.23pass.com`.
+- Hardened callbacks & sessions: cookie login CSRF defense, dev-cookie gating, audience isolation, 120 s handoff TTL, geo-bound session cookies, scoped session revocation on full profile clear, and `0`-day action-only session TTL support.
+- Added configurable age checking (`16+` / `18+` / `21+` / custom + `+ID` verification), 1-time admin break-glass access links, and `X-23Pass-Token` / `Authorization: Bearer` header token support.
+
 ## 2.1.0 — 2026-12-14
 
 - Added privacy-preserving `/24` (IPv4) & `/48` (IPv6) edge regional & AU VPN subnet caching with thread-safe LRU cache and real peer IP anti-spoofing across ASGI and WSGI middlewares.

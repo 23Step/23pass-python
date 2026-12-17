@@ -1,6 +1,6 @@
 # pass23 — Official 23Pass Python SDK
 
-Zero-dependency Route Guard middleware (ASGI & WSGI) and Action Widget token verifier for **[23Pass](https://23pass.com.au)** — verified Australian human identity with zero DNS changes.
+Zero-dependency **Route Guard** middleware (ASGI & WSGI), **Action Widget** verifier, and **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE) client for **[23Pass](https://23pass.com.au)** — verified Australian human identity and drop-in 3FA with zero DNS changes.
 
 Uses only the Python standard library (`urllib`, `hmac`, `hashlib`, `ipaddress`) so it drops cleanly into **FastAPI**, **Starlette**, **Quart**, **Litestar**, **Flask**, and **Django**.
 
@@ -76,13 +76,42 @@ if not res.valid:
     raise PermissionError(res.error or "23Pass verification required")
 ```
 
+### 23Pass Login ("Continue with 23Pass" — OIDC + PKCE)
+
+Let verified Australians sign in passwordlessly with a 1-Tap Passkey and receive a privacy-preserving pairwise `sub` plus verified `kyc_strength` (`lite`, `standard`, or `strong`):
+
+```python
+import os
+from pass23 import create_login_request, exchange_login_code
+
+# 1. Start route: generate PKCE S256 + CSRF state + OIDC nonce
+login = create_login_request(
+    client_id=os.environ["PASS23_CLIENT_ID"],  # p23oidc_...
+    redirect_uri="https://your-app.com.au/api/auth/callback/23pass",
+    min_strength="standard",  # "lite" | "standard" | "strong"
+)
+# Save login.code_verifier, login.state, login.nonce in the session, then redirect to login.authorize_url
+
+# 2. Callback route: verify state matches, then exchange authorization code
+result = exchange_login_code(
+    client_id=os.environ["PASS23_CLIENT_ID"],
+    client_secret=os.environ.get("PASS23_CLIENT_SECRET"),  # omit for public PKCE clients
+    code=request.query_params["code"],
+    redirect_uri="https://your-app.com.au/api/auth/callback/23pass",
+    code_verifier=saved_code_verifier,
+    expected_nonce=saved_nonce,
+    min_strength="standard",
+)
+# result.claims -> Pass23LoginClaims(sub=..., kyc_verified=True, kyc_strength="standard", country="AU", ...)
+```
+
 ## Security Notes
 
 - **Works on any host or CDN (privacy-preserving regional & VPN detection):** ASGI and WSGI middlewares automatically evaluate truncated IPv4 `/24` and IPv6 `/48` prefixes with a 15-minute local thread-safe LRU cache (raw visitor IPs are never transmitted for regional lookups, and unmatched public routes trigger zero lookups).
 - **Configure `trusted_geo_provider`** (`"auto"`, `"edge"`, `"cloudflare"`, `"vercel"`, `"cloudfront"`, `"gcp"`, or `"none"`) to match your hosting stack.
-- **Session cookies (`v2py.`):** Signed with `HMAC-SHA256` using `cookie_secret` (defaults to `secret_key`), bound to `aud` (tenant hostname), verified locally in `< 0.1 ms`, and automatically revoked on overseas geo-jump or commercial AU VPN ASN detection.
-- **Callback redemption:** `/__23pass/callback` redeems handoff tokens atomically via `POST /api/v1/verify` with `required_strength="lite"` and rejects non-interactive `domestic_fastpath`, `monitor_pass`, and `sdk_action` tokens.
-- **Live Integration Status & Signed Probes:** `pass23` sends `X-23Pass-SDK: pass23-python/2.1.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` for the 23Pass Dashboard **Status** tab and live verification checks (silently ignoring unauthenticated probes).
+- **Session cookies (`v2py.`) & header tokens:** Signed with `HMAC-SHA256` using `cookie_secret` (defaults to `secret_key`), bound to `aud` (tenant hostname) and verified geo, verified locally in `< 0.1 ms`, and automatically revoked on overseas geo-jump, commercial AU VPN ASN detection, or full profile clear. Supports `0`-day action-only step-up cookies, configurable age checks (`18+` / custom + `+ID`), `X-23Pass-Token` header auth, and 1-time admin break-glass links.
+- **Callback redemption:** `/__23pass/callback` enforces strict CSRF + 120 s handoff TTL, redeems handoff tokens atomically via `POST https://auth.23pass.com/api/v1/verify`, and rejects non-interactive `domestic_fastpath`, `monitor_pass`, and `sdk_action` tokens.
+- **Live Integration Status & Signed Probes:** `pass23` sends `X-23Pass-SDK: pass23-python/2.2.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` for the 23Pass Dashboard **Status** tab and live verification checks (silently ignoring unauthenticated probes).
 - See [SECURITY.md](./SECURITY.md) for responsible disclosure.
 
 ## Documentation & License

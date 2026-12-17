@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import unittest
 import urllib.parse
 from io import BytesIO
@@ -107,6 +108,31 @@ class Pass23PythonSdkTests(unittest.TestCase):
         ctx, resp = guard.evaluate(
             method="GET", path="/admin/panel", query_string="", scheme="https",
             host="portal.example.com.au", headers={"Cookie": cookie_pair, "CF-IPCountry": "RU", "Accept": "text/html"},
+        )
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp[0], 302)
+
+        # Overseas Australian verifying from PL can browse from PL (no redirect loop), but PL->RU jump revokes
+        ctx, resp = guard.evaluate(
+            method="POST", path="/__23pass/callback", query_string="", scheme="https",
+            host="portal.example.com.au",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "PL"},
+            body_bytes=b"pass_token=valid_tok&next=%2Fadmin%2Fpanel",
+        )
+        self.assertEqual(resp[0], 303)
+        pl_cookie = dict(resp[1])["set-cookie"].split(";")[0]
+
+        ctx, resp = guard.evaluate(
+            method="GET", path="/admin/panel", query_string="", scheme="https",
+            host="portal.example.com.au", headers={"Cookie": pl_cookie, "CF-IPCountry": "PL", "Accept": "text/html"},
+        )
+        self.assertIsNone(resp)
+        self.assertTrue(ctx.verified)
+        self.assertEqual(ctx.country, "PL")
+
+        ctx, resp = guard.evaluate(
+            method="GET", path="/admin/panel", query_string="", scheme="https",
+            host="portal.example.com.au", headers={"Cookie": pl_cookie, "CF-IPCountry": "RU", "Accept": "text/html"},
         )
         self.assertIsNotNone(resp)
         self.assertEqual(resp[0], 302)
@@ -929,7 +955,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIsNone(ctx_bad)
         self.assertIsNotNone(resp_bad)
         self.assertEqual(resp_bad[0], 403)
-        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.1.0")
+        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.2.0")
 
         # Valid probe returns 200 with HMAC proof
         ctx_ok, resp_ok = guard.evaluate(
@@ -958,6 +984,702 @@ class Pass23PythonSdkTests(unittest.TestCase):
             ).digest()
         ).decode("ascii").rstrip("=")
         self.assertEqual(body["proof"], expected_proof)
+
+    def test_header_token_and_bearer_verification_with_geojump_revocation(self):
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_hdr",
+            "hostname": "api.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/api/*", "methods": ["GET", "POST"], "gate_policy": "all_traffic", "min_identity_strength": "standard"},
+            ],
+            "gate_policy": "all_traffic",
+            "min_identity_strength": "standard",
+            "session_ttl_days": 30,
+            "block_au_vpns": True,
+            "fail_open": False,
+            "au_vpn_asns": [9009],
+        }
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_hdr",
+                secret_key="sk_live_py_hdr_secret",
+                local_only=True,
+                fallback_policy=policy,
+            )
+        )
+        token = guard._sign_cookie(
+            {
+                "sub": "usr_py_api",
+                "aud": "api.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "exp": 4102444800,
+            }
+        )
+        ctx_hdr, resp_hdr = guard.evaluate(
+            method="GET",
+            path="/api/orders",
+            query_string="",
+            scheme="https",
+            host="api.example.com.au",
+            headers={"X-23Pass-Token": token, "CF-IPCountry": "AU"},
+        )
+        self.assertIsNone(resp_hdr)
+        self.assertIsNotNone(ctx_hdr)
+        self.assertEqual(ctx_hdr.decision, "verified_token")
+        self.assertEqual(ctx_hdr.user_id, "usr_py_api")
+
+        ctx_bearer, resp_bearer = guard.evaluate(
+            method="GET",
+            path="/api/orders",
+            query_string="",
+            scheme="https",
+            host="api.example.com.au",
+            headers={"Authorization": f"Bearer {token}", "CF-IPCountry": "AU"},
+        )
+        self.assertIsNone(resp_bearer)
+        self.assertEqual(ctx_bearer.decision, "verified_token")
+
+        ctx_jump, resp_jump = guard.evaluate(
+            method="GET",
+            path="/api/orders",
+            query_string="",
+            scheme="https",
+            host="api.example.com.au",
+            headers={"X-23Pass-Token": token, "CF-IPCountry": "US"},
+        )
+        self.assertIsNone(ctx_jump)
+        self.assertIsNotNone(resp_jump)
+        self.assertEqual(resp_jump[0], 401)
+
+    def test_revoked_users_policy_rejects_and_expires_session_cookie(self) -> None:
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_rev",
+            "hostname": "api.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/vault/*", "methods": ["GET"], "gate_policy": "all_traffic", "min_identity_strength": "lite"},
+            ],
+            "gate_policy": "all_traffic",
+            "min_identity_strength": "lite",
+            "session_ttl_days": 30,
+            "block_au_vpns": True,
+            "fail_open": False,
+            "au_vpn_asns": [9009],
+            "revoked_users": {"usr_py_revoked": 1765810000},
+        }
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_rev",
+                secret_key="sk_live_py_rev_secret",
+                local_only=True,
+                fallback_policy=policy,
+            )
+        )
+        revoked_cookie = "__Host-23pass_session=" + guard._sign_cookie(
+            {
+                "sub": "usr_py_revoked",
+                "aud": "api.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "lite_sms",
+                "strength": "lite",
+                "iat": 1765809990,
+                "exp": 4102444800,
+            }
+        )
+        ctx, resp = guard.evaluate(
+            method="GET",
+            path="/vault/docs",
+            query_string="",
+            scheme="https",
+            host="api.example.com.au",
+            headers={"Cookie": revoked_cookie, "Accept": "text/html", "CF-IPCountry": "AU"},
+        )
+        self.assertIsNone(ctx)
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp[0], 302)
+        set_cookies = [v for k, v in resp[1] if k.lower() == "set-cookie"]
+        self.assertTrue(any("__Host-23pass_session=;" in c and "Max-Age=0" in c for c in set_cookies))
+
+        active_cookie = "__Host-23pass_session=" + guard._sign_cookie(
+            {
+                "sub": "usr_py_other",
+                "aud": "api.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "lite_sms",
+                "strength": "lite",
+                "iat": 1765809990,
+                "exp": 4102444800,
+            }
+        )
+        ctx_ok, resp_ok = guard.evaluate(
+            method="GET",
+            path="/vault/docs",
+            query_string="",
+            scheme="https",
+            host="api.example.com.au",
+            headers={"Cookie": active_cookie, "Accept": "text/html", "CF-IPCountry": "AU"},
+        )
+        self.assertIsNone(resp_ok)
+        self.assertIsNotNone(ctx_ok)
+        self.assertTrue(ctx_ok.verified)
+        self.assertEqual(ctx_ok.user_id, "usr_py_other")
+
+    def test_route_guard_min_age_presets_custom_exemptions_and_monotonic_scopes(self) -> None:
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_age",
+            "hostname": "cellars.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/shop/*", "methods": ["GET"], "unauth_action": "auto"},
+                {"pattern": "/vip/*", "methods": ["GET"], "min_age": 25, "unauth_action": "json_401"},
+                {"pattern": "/public/*", "methods": ["GET"], "min_age": None, "unauth_action": "auto"},
+            ],
+            "gate_policy": "foreign_only",
+            "min_identity_strength": "lite",
+            "min_age": 18,
+            "age_require_id": True,
+            "session_ttl_days": 30,
+            "block_au_vpns": True,
+            "fail_open": False,
+        }
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_age",
+                secret_key="sk_live_py_age_secret",
+                local_only=True,
+                fallback_policy=policy,
+            )
+        )
+
+        # 1. Clean AU residential visitor CANNOT bypass site-default 18+ route via domestic_fastpath
+        ctx_au, resp_au = guard.evaluate(
+            method="GET",
+            path="/shop/wines",
+            query_string="",
+            scheme="https",
+            host="cellars.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        self.assertIsNone(ctx_au)
+        self.assertIsNotNone(resp_au)
+        self.assertEqual(resp_au[0], 302)
+        loc = dict(resp_au[1]).get("location", "")
+        self.assertIn("reason=scope_required", loc)
+        self.assertIn("age%3A18%2B", loc)
+
+        # 2. Explicit per-route min_age=None exemption allows AU domestic_fastpath
+        ctx_pub, resp_pub = guard.evaluate(
+            method="GET",
+            path="/public/info",
+            query_string="",
+            scheme="https",
+            host="cellars.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        self.assertIsNone(resp_pub)
+        self.assertIsNotNone(ctx_pub)
+        self.assertEqual(ctx_pub.decision, "domestic_fastpath")
+
+        # 3. Signed cookie with age:18+ passes /shop/* (18+) but gets 403 required_min_age=25 on /vip/*
+        cookie_18 = "__Host-23pass_session=" + guard._sign_cookie(
+            {
+                "sub": "usr_py_18",
+                "aud": "cellars.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "scopes": ["au_human", "age:16+", "age:18+"],
+                "exp": 4102444800,
+            }
+        )
+        ctx_shop, resp_shop = guard.evaluate(
+            method="GET",
+            path="/shop/wines",
+            query_string="",
+            scheme="https",
+            host="cellars.example.com.au",
+            headers={"Cookie": cookie_18, "CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        self.assertIsNone(resp_shop)
+        self.assertTrue(ctx_shop.verified)
+        self.assertIn("age:18+", ctx_shop.scopes)
+
+        ctx_vip_18, resp_vip_18 = guard.evaluate(
+            method="GET",
+            path="/vip/lounge",
+            query_string="",
+            scheme="https",
+            host="cellars.example.com.au",
+            headers={"Cookie": cookie_18, "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_vip_18)
+        self.assertIsNotNone(resp_vip_18)
+        self.assertEqual(resp_vip_18[0], 401)
+        vip_body = json.loads(resp_vip_18[2].decode("utf-8"))
+        self.assertEqual(vip_body["error"], "23pass_scope_required")
+        self.assertEqual(vip_body["required_min_age"], 25)
+        self.assertEqual(vip_body["missing_scopes"], ["age:25+"])
+
+        # 4. Monotonic satisfaction: cookie carrying only age:25+ passes BOTH /shop/* (18+) and /vip/* (25+)
+        cookie_25 = "__Host-23pass_session=" + guard._sign_cookie(
+            {
+                "sub": "usr_py_25",
+                "aud": "cellars.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "scopes": ["au_human", "age:25+"],
+                "exp": 4102444800,
+            }
+        )
+        ctx_shop_25, resp_shop_25 = guard.evaluate(
+            method="GET",
+            path="/shop/wines",
+            query_string="",
+            scheme="https",
+            host="cellars.example.com.au",
+            headers={"Cookie": cookie_25, "CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        self.assertIsNone(resp_shop_25)
+        self.assertTrue(ctx_shop_25.verified)
+
+        ctx_vip_25, resp_vip_25 = guard.evaluate(
+            method="GET",
+            path="/vip/lounge",
+            query_string="",
+            scheme="https",
+            host="cellars.example.com.au",
+            headers={"Cookie": cookie_25, "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(resp_vip_25)
+        self.assertTrue(ctx_vip_25.verified)
+        self.assertIn("age:25+", ctx_vip_25.scopes)
+
+        # 5. Lite + no-ID age check (`age_require_id=False`, `min_identity_strength="lite"`, `min_age=18`)
+        # requires `age_declared:18+`, accepts Lite declared cookie, and declared cookie NEVER satisfies +ID `age:18+`
+        lite_decl_policy = {
+            "version": 1,
+            "site_key": "pk_live_py_age_lite",
+            "hostname": "pub.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_all",
+            "protected_routes": [],
+            "gate_policy": "foreign_only",
+            "min_identity_strength": "lite",
+            "min_age": 18,
+            "age_require_id": False,
+            "session_ttl_days": 30,
+            "block_au_vpns": True,
+            "fail_open": False,
+        }
+        lite_guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_age_lite",
+                secret_key="sk_live_py_age_lite_secret",
+                local_only=True,
+                fallback_policy=lite_decl_policy,
+            )
+        )
+        _, resp_lite_anon = lite_guard.evaluate(
+            method="GET",
+            path="/drinks",
+            query_string="",
+            scheme="https",
+            host="pub.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        self.assertIsNotNone(resp_lite_anon)
+        self.assertIn("age_declared%3A18%2B", dict(resp_lite_anon[1]).get("location", ""))
+
+        lite_decl_cookie = "__Host-23pass_session=" + lite_guard._sign_cookie(
+            {
+                "sub": "usr_py_lite_decl",
+                "aud": "pub.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "lite_sms",
+                "strength": "lite",
+                "scopes": ["au_human", "age_declared:18+"],
+                "exp": 4102444800,
+            }
+        )
+        ctx_lite_ok, resp_lite_ok = lite_guard.evaluate(
+            method="GET",
+            path="/drinks",
+            query_string="",
+            scheme="https",
+            host="pub.example.com.au",
+            headers={"Cookie": lite_decl_cookie, "CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        self.assertIsNone(resp_lite_ok)
+        self.assertTrue(ctx_lite_ok.verified)
+
+        # Declared age cookie on +ID site MUST be rejected
+        decl_on_id_cookie = "__Host-23pass_session=" + guard._sign_cookie(
+            {
+                "sub": "usr_py_decl_on_id",
+                "aud": "cellars.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "scopes": ["au_human", "age_declared:25+"],
+                "exp": 4102444800,
+            }
+        )
+        ctx_decl_blocked, resp_decl_blocked = guard.evaluate(
+            method="GET",
+            path="/shop/wines",
+            query_string="",
+            scheme="https",
+            host="cellars.example.com.au",
+            headers={"Cookie": decl_on_id_cookie, "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_decl_blocked)
+        self.assertIsNotNone(resp_decl_blocked)
+        self.assertEqual(resp_decl_blocked[0], 401)
+        self.assertEqual(json.loads(resp_decl_blocked[2].decode("utf-8"))["missing_scopes"], ["age:18+"])
+
+    def test_break_glass_id_and_unverified_session_caps_route_scoping_and_revocation(self):
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_bg",
+            "hostname": "ops.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/admin/*", "methods": [], "gate_policy": "all_traffic", "min_identity_strength": "strong", "unauth_action": "json_401"},
+                {"pattern": "/billing/*", "methods": [], "gate_policy": "all_traffic", "min_identity_strength": "standard", "unauth_action": "json_401"},
+                {"pattern": "/alcohol/*", "methods": [], "gate_policy": "foreign_only", "min_identity_strength": "standard", "required_scopes": ["age:18+"], "unauth_action": "json_401"},
+            ],
+            "gate_policy": "foreign_only",
+            "min_identity_strength": "standard",
+            "session_ttl_days": 30,
+            "block_au_vpns": True,
+            "fail_open": False,
+        }
+
+        def fake_opener(req, timeout=3.0):
+            body = json.loads(req.data.decode("utf-8"))
+            tok = body.get("token", "")
+            if tok == "tok_bg_id":
+                payload = {
+                    "valid": True,
+                    "user_id": "pass:bgp_py_1",
+                    "country": "US",
+                    "kyc_verified": True,
+                    "kyc_lane": "break_glass_id",
+                    "kyc_strength": "standard",
+                    "scopes": ["au_human", "age:18+"],
+                    "session_max_age": 1800,
+                    "allowed_routes": ["/admin/*"],
+                    "break_glass_code": "BG-PYID-1234",
+                    "token_use": "callback",
+                    "jti": "jti_bg_id_1",
+                }
+            else:
+                payload = {
+                    "valid": True,
+                    "user_id": "pass:bgp_py_2",
+                    "country": "US",
+                    "kyc_verified": False,
+                    "kyc_lane": "break_glass_unverified",
+                    "session_max_age": 900,
+                    "allowed_routes": ["/*"],
+                    "break_glass_code": "BG-PYNO-5678",
+                    "token_use": "callback",
+                    "jti": "jti_bg_no_1",
+                }
+            return _FakeResp(payload, 200)
+
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_bg",
+                secret_key="sk_live_py_bg_secret",
+                local_only=True,
+                fallback_policy=policy,
+                trusted_geo_provider="cloudflare",
+                geo_lookup=False,
+            ),
+            opener=fake_opener,
+        )
+
+        # 1. ID-checked break-glass callback seals short 1800s cookie (NOT 30 days)
+        _, cb_id = guard.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="ops.example.com.au",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "US"},
+            body_bytes=b"pass_token=tok_bg_id&next=%2Fadmin%2Fconsole",
+        )
+        self.assertIsNotNone(cb_id)
+        self.assertEqual(cb_id[0], 303)
+        set_cookie_id = dict((k.lower(), v) for k, v in cb_id[1])["set-cookie"]
+        self.assertIn("Max-Age=1800", set_cookie_id)
+        cookie_id = set_cookie_id.split(";", 1)[0]
+
+        # Allowed on /admin/console (even strong + all_traffic)
+        ctx_admin, resp_admin = guard.evaluate(
+            method="GET",
+            path="/admin/console",
+            query_string="",
+            scheme="https",
+            host="ops.example.com.au",
+            headers={"Cookie": cookie_id, "CF-IPCountry": "US", "Accept": "application/json"},
+        )
+        self.assertIsNone(resp_admin)
+        self.assertTrue(ctx_admin.verified)
+        self.assertEqual(ctx_admin.decision, "break_glass_id")
+        self.assertEqual(ctx_admin.break_glass_code, "BG-PYID-1234")
+
+        # Denied on /billing/invoices (outside allowed_routes)
+        ctx_bill, resp_bill = guard.evaluate(
+            method="GET",
+            path="/billing/invoices",
+            query_string="",
+            scheme="https",
+            host="ops.example.com.au",
+            headers={"Cookie": cookie_id, "CF-IPCountry": "US", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_bill)
+        self.assertEqual(resp_bill[0], 401)
+
+        # 2. No-ID break-glass unlocks /admin/console (verified=False) but NEVER bypasses /alcohol/* (age:18+)
+        _, cb_noid = guard.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="ops.example.com.au",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "US"},
+            body_bytes=b"pass_token=tok_bg_noid&next=%2Fadmin%2Fconsole",
+        )
+        set_cookie_noid = dict((k.lower(), v) for k, v in cb_noid[1])["set-cookie"]
+        self.assertIn("Max-Age=900", set_cookie_noid)
+        cookie_noid = set_cookie_noid.split(";", 1)[0]
+
+        ctx_noid_admin, resp_noid_admin = guard.evaluate(
+            method="GET",
+            path="/admin/console",
+            query_string="",
+            scheme="https",
+            host="ops.example.com.au",
+            headers={"Cookie": cookie_noid, "CF-IPCountry": "US", "Accept": "application/json"},
+        )
+        self.assertIsNone(resp_noid_admin)
+        self.assertFalse(ctx_noid_admin.verified)
+        self.assertEqual(ctx_noid_admin.decision, "break_glass_unverified")
+
+        ctx_noid_age, resp_noid_age = guard.evaluate(
+            method="GET",
+            path="/alcohol/wines",
+            query_string="",
+            scheme="https",
+            host="ops.example.com.au",
+            headers={"Cookie": cookie_noid, "CF-IPCountry": "US", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_noid_age)
+        self.assertEqual(resp_noid_age[0], 401)
+
+    def test_rejects_unprefixed_dev_cookie_in_https_prod(self):
+        policy = {
+            "hostname": "bank.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "gate_policy": "all_traffic",
+            "min_identity_strength": "standard",
+            "session_ttl_days": 30,
+            "block_au_vpns": True,
+            "fail_open": False,
+            "bypass_paths": [],
+            "ip_allowlist": [],
+            "au_vpn_asns": [9009],
+            "protected_routes": [
+                {"pattern": "/admin/*", "methods": [], "gate_policy": "all_traffic", "unauth_action": "auto"}
+            ],
+        }
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_dev_gate_py",
+                secret_key="sk_live_dev_gate_py_secret",
+                local_only=True,
+                allow_insecure_local_cookie=False,
+                trusted_geo_provider="cloudflare",
+                fallback_policy=policy,
+            )
+        )
+        import time
+
+        now = int(time.time())
+        sealed = guard._sign_cookie(
+            {
+                "sub": "usr-tossed-py",
+                "aud": "bank.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        )
+
+        # Unprefixed 23pass_session MUST be ignored on HTTPS production requests
+        ctx_tossed, resp_tossed = guard.evaluate(
+            method="GET",
+            path="/admin/panel",
+            query_string="",
+            scheme="https",
+            host="bank.example.com.au",
+            headers={"Cookie": f"23pass_session={sealed}", "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_tossed)
+        self.assertEqual(resp_tossed[0], 401)
+
+        # Properly prefixed __Host-23pass_session IS accepted on HTTPS production requests
+        ctx_host, resp_host = guard.evaluate(
+            method="GET",
+            path="/admin/panel",
+            query_string="",
+            scheme="https",
+            host="bank.example.com.au",
+            headers={"Cookie": f"__Host-23pass_session={sealed}", "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(resp_host)
+        self.assertTrue(ctx_host.verified)
+
+        # Local http://localhost still accepts 23pass_session
+        ctx_local, resp_local = guard.evaluate(
+            method="GET",
+            path="/admin/panel",
+            query_string="",
+            scheme="http",
+            host="localhost:8000",
+            headers={"Cookie": f"23pass_session={sealed}", "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(resp_local)
+        self.assertTrue(ctx_local.verified)
+
+    def test_zero_session_ttl_days_issues_non_persistent_step_up_cookie(self):
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_zero",
+            "hostname": "transfers.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/transfers/*", "methods": [], "gate_policy": "all_traffic", "min_identity_strength": "strong", "unauth_action": "auto"},
+            ],
+            "gate_policy": "all_traffic",
+            "min_identity_strength": "strong",
+            "session_ttl_days": 0,
+            "block_au_vpns": True,
+            "fail_open": False,
+        }
+
+        def fake_opener(req, timeout=3.0):
+            return _FakeResp(
+                {
+                    "valid": True,
+                    "user_id": "usr_py_wire_1",
+                    "country": "AU",
+                    "kyc_verified": True,
+                    "kyc_lane": "strong_id_sms_bank",
+                    "kyc_strength": "strong",
+                    "token_use": "callback",
+                    "jti": "jti_py_zero_1",
+                },
+                200,
+            )
+
+        # 1. Policy session_ttl_days=0 -> non-persistent session cookie (no Max-Age) with 900s exp
+        guard_default = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_zero",
+                secret_key="sk_live_py_zero_secret",
+                local_only=True,
+                fallback_policy=policy,
+                trusted_geo_provider="cloudflare",
+                geo_lookup=False,
+            ),
+            opener=fake_opener,
+        )
+        now_before = int(time.time())
+        _, cb_default = guard_default.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="transfers.example.com.au",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "AU"},
+            body_bytes=b"pass_token=tok_py_zero&next=%2Ftransfers%2Fnew",
+        )
+        self.assertIsNotNone(cb_default)
+        self.assertEqual(cb_default[0], 303)
+        set_cookie = dict((k.lower(), v) for k, v in cb_default[1])["set-cookie"]
+        self.assertIn("__Host-23pass_session=v2py.", set_cookie)
+        self.assertNotIn("Max-Age=", set_cookie)
+        raw_val = set_cookie.split(";", 1)[0].split("=", 1)[1]
+        claims = guard_default._verify_cookie(raw_val, "transfers.example.com.au")
+        self.assertIsNotNone(claims)
+        self.assertGreaterEqual(claims["exp"] - now_before, 895)
+        self.assertLessEqual(claims["exp"] - now_before, 905)
+
+        # 2. Explicit config session_days=0 overrides 30-day policy (no Python falsy `0 or 30` bug!) + custom 300s step-up TTL
+        policy_30 = dict(policy, session_ttl_days=30)
+        guard_custom = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_zero",
+                secret_key="sk_live_py_zero_secret",
+                session_days=0,
+                action_session_ttl_seconds=300,
+                local_only=True,
+                fallback_policy=policy_30,
+                trusted_geo_provider="cloudflare",
+                geo_lookup=False,
+            ),
+            opener=fake_opener,
+        )
+        now_custom = int(time.time())
+        _, cb_custom = guard_custom.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="transfers.example.com.au",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "AU"},
+            body_bytes=b"pass_token=tok_py_zero&next=%2Ftransfers%2Fnew",
+        )
+        set_cookie_custom = dict((k.lower(), v) for k, v in cb_custom[1])["set-cookie"]
+        self.assertNotIn("Max-Age=", set_cookie_custom)
+        raw_custom = set_cookie_custom.split(";", 1)[0].split("=", 1)[1]
+        claims_custom = guard_custom._verify_cookie(raw_custom, "transfers.example.com.au")
+        self.assertIsNotNone(claims_custom)
+        self.assertGreaterEqual(claims_custom["exp"] - now_custom, 295)
+        self.assertLessEqual(claims_custom["exp"] - now_custom, 305)
 
 
 if __name__ == "__main__":
