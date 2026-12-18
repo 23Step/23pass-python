@@ -81,6 +81,7 @@ if not res.valid:
 Create hosted or modal Australian identity verification sessions (zero stored IDs under APP 9, unlimited sessions on paid plans) and verify signed `X-23Pass-Signature` webhooks:
 
 ```python
+import json
 import os
 from pass23 import (
     create_identity_session,
@@ -88,27 +89,31 @@ from pass23 import (
     verify_webhook_signature,
 )
 
-# 1. Create a Verification Session from your backend
+# 1. Create a Verification Session from your backend (defaults to https://app.23pass.com.au)
 session = create_identity_session(
     secret_key=os.environ["PASS23_SECRET_KEY"],
     type="document_selfie",  # "document_selfie" | "age_check" | "bank_and_id" | "australian_human"
+    min_age=18,
     return_url="https://your-app.com.au/onboarding/complete",
     webhook_url="https://your-app.com.au/api/webhooks/23pass-identity",
     client_reference_id="user_123",
+    dvs_mode="if_available",  # APP 9 now; auto-upgrades when Enterprise DVS launches
 )
 # Redirect user to session["url"], or pass session["id"] + session["client_secret"] to @23pass/js
 
 # 2. Verify signed webhook payloads (pass raw unparsed bytes/str body)
-result = verify_webhook_signature(
-    raw_body=raw_body,
-    signature_header=request.headers.get("X-23Pass-Signature", ""),
-    webhook_secret=os.environ["PASS23_IDENTITY_WEBHOOK_SECRET"],
+ok, reason = verify_webhook_signature(
+    raw_body,
+    request.headers.get("X-23Pass-Signature"),
+    os.environ["PASS23_IDENTITY_WEBHOOK_SECRET"],
 )
-if result.valid and result.event and result.event.get("type") == "identity.verification_session.verified":
-    full = get_identity_session(
-        secret_key=os.environ["PASS23_SECRET_KEY"],
-        session_id=result.event["data"]["object"]["id"],
-    )
+if ok:
+    event = json.loads(raw_body)
+    if event.get("type") == "identity.session.verified":
+        full = get_identity_session(
+            secret_key=os.environ["PASS23_SECRET_KEY"],
+            session_id=event["data"]["object"]["id"],
+        )
 ```
 
 ### 23Pass Login ("Continue with 23Pass" — OIDC + PKCE)
