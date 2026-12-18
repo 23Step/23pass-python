@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.0 — 2026-12-18
+
+- Added **23Pass Identity** Verification Sessions & Signed Webhooks module (`pass23.identity`: `create_identity_session`, `get_identity_session`, `list_identity_sessions`, `cancel_identity_session`, `redact_identity_session`, `verify_webhook_signature`) with planned optional AU Government DVS check options (`dvs_check`).
+- Added composable **Physical Security Key (FIDO2 / AAL3)** and **4FA** route enforcement parity (`require_hardware_key`, `hwk` session claim, `X-23Pass-Hardware-Key` context header).
+- Added offline `RS256` JWKS signature verification for 23Pass Login `id_token`s, ASGI WebSocket gating, `asyncio.to_thread` offloading for blocking HTTP syncs, 64 KiB callback body caps, negative geo caching, and linear-time NFA route glob matching.
+
 ## 2.2.0 — 2026-12-17
 
 - Added zero-dependency **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE `S256`) helpers: `generate_pkce_pair()`, `build_login_url()`, `create_login_request()`, `exchange_login_code()`, and `fetch_login_userinfo()`.

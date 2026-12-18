@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
-from .client import CALLBACK_PATH, Pass23Config, Pass23Guard
+from .client import CALLBACK_PATH, Pass23Config, Pass23Guard, canonicalize_pathname
+
+MAX_CALLBACK_BODY_BYTES = 64 * 1024
 
 
 class Pass23ASGIMiddleware:
@@ -12,23 +16,47 @@ class Pass23ASGIMiddleware:
         self.guard = Pass23Guard(config, opener=opener)
 
     async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http":
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
 
         headers = {k.decode("latin1"): v.decode("latin1") for k, v in scope.get("headers", [])}
-        method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", "/"))
+        canonical = canonicalize_pathname(path)
         query_string = (scope.get("query_string") or b"").decode("latin1")
-        scheme = str(scope.get("scheme", "https"))
+        raw_scheme = str(scope.get("scheme", "wss" if scope_type == "websocket" else "https")).lower()
+        if scope_type == "websocket":
+            scheme = "https" if raw_scheme == "wss" else ("http" if raw_scheme == "ws" else raw_scheme)
+            method = "GET"
+        else:
+            scheme = raw_scheme
+            method = str(scope.get("method", "GET")).upper()
         host = headers.get("host") or "localhost"
 
         body = b""
-        if path == CALLBACK_PATH and method == "POST":
+        if scope_type == "http" and canonical == CALLBACK_PATH and method == "POST":
             chunks: List[bytes] = []
+            total_bytes = 0
             while True:
                 msg = await receive()
-                chunks.append(msg.get("body", b""))
+                chunk = msg.get("body", b"") or b""
+                total_bytes += len(chunk)
+                if total_bytes > MAX_CALLBACK_BODY_BYTES:
+                    err_body = json.dumps({"error": "callback_payload_too_large"}).encode("utf-8")
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": 413,
+                            "headers": [
+                                (b"content-type", b"application/json"),
+                                (b"cache-control", b"no-store"),
+                            ],
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": err_body})
+                    return
+                chunks.append(chunk)
                 if not msg.get("more_body", False):
                     break
             body = b"".join(chunks)
@@ -40,7 +68,9 @@ class Pass23ASGIMiddleware:
             else None
         )
 
-        ctx, response = self.guard.evaluate(
+        # Offload blocking HTTP I/O (policy sync, /api/v1/geo, /api/v1/verify) off the ASGI event loop
+        ctx, response = await asyncio.to_thread(
+            self.guard.evaluate,
             method=method,
             path=path,
             query_string=query_string,
@@ -53,6 +83,10 @@ class Pass23ASGIMiddleware:
 
         if response is not None:
             status, resp_headers, resp_body = response
+            if scope_type == "websocket":
+                close_code = 4403 if status == 403 else 4401
+                await send({"type": "websocket.close", "code": close_code})
+                return
             await send(
                 {
                     "type": "http.response.start",
@@ -64,6 +98,19 @@ class Pass23ASGIMiddleware:
             return
 
         scope["pass23"] = ctx
+        if scope_type == "http" and ctx is not None and ctx.clear_cookies:
+            clear_encoded = [(k.encode("latin1"), v.encode("latin1")) for k, v in ctx.clear_cookies]
+
+            async def send_with_clear(message: Dict[str, Any]) -> None:
+                if message.get("type") == "http.response.start":
+                    existing = list(message.get("headers") or [])
+                    existing.extend(clear_encoded)
+                    message = {**message, "headers": existing}
+                await send(message)
+
+            await self.app(scope, receive, send_with_clear)
+            return
+
         await self.app(scope, receive, send)
 
 
@@ -84,18 +131,38 @@ class Pass23WSGIMiddleware:
 
         method = str(environ.get("REQUEST_METHOD", "GET")).upper()
         path = str(environ.get("PATH_INFO", "/"))
+        canonical = canonicalize_pathname(path)
         query_string = str(environ.get("QUERY_STRING", ""))
         scheme = str(environ.get("wsgi.url_scheme", "https"))
         host = environ.get("HTTP_HOST") or "localhost"
 
         body = b""
-        if path == CALLBACK_PATH and method == "POST":
+        if canonical == CALLBACK_PATH and method == "POST":
+            raw_len = environ.get("CONTENT_LENGTH")
             try:
-                length = int(environ.get("CONTENT_LENGTH") or 0)
-                if length > 0 and "wsgi.input" in environ:
-                    body = environ["wsgi.input"].read(length)
+                length: Optional[int] = int(raw_len) if raw_len not in (None, "") else None
             except Exception:
-                body = b""
+                length = None
+            if length is not None and length > MAX_CALLBACK_BODY_BYTES:
+                err_body = json.dumps({"error": "callback_payload_too_large"}).encode("utf-8")
+                start_response(
+                    "413 Payload Too Large",
+                    [("content-type", "application/json"), ("cache-control", "no-store")],
+                )
+                return [err_body]
+            if "wsgi.input" in environ:
+                try:
+                    to_read = length if (length is not None and length >= 0) else (MAX_CALLBACK_BODY_BYTES + 1)
+                    body = environ["wsgi.input"].read(min(to_read, MAX_CALLBACK_BODY_BYTES + 1))
+                except Exception:
+                    body = b""
+                if len(body) > MAX_CALLBACK_BODY_BYTES:
+                    err_body = json.dumps({"error": "callback_payload_too_large"}).encode("utf-8")
+                    start_response(
+                        "413 Payload Too Large",
+                        [("content-type", "application/json"), ("cache-control", "no-store")],
+                    )
+                    return [err_body]
 
         peer_ip = str(environ.get("REMOTE_ADDR") or "").strip() or None
 
@@ -112,11 +179,29 @@ class Pass23WSGIMiddleware:
 
         if response is not None:
             status, resp_headers, resp_body = response
-            status_text = {302: "302 Found", 303: "303 See Other", 401: "401 Unauthorized", 403: "403 Forbidden", 503: "503 Service Unavailable"}.get(
-                status, f"{status} Status"
-            )
+            status_text = {
+                302: "302 Found",
+                303: "303 See Other",
+                401: "401 Unauthorized",
+                403: "403 Forbidden",
+                413: "413 Payload Too Large",
+                503: "503 Service Unavailable",
+            }.get(status, f"{status} Status")
             start_response(status_text, resp_headers)
             return [resp_body]
 
         environ["pass23"] = ctx
+        if ctx is not None and ctx.clear_cookies:
+            clear_list = list(ctx.clear_cookies)
+
+            def start_response_with_clear(
+                status: str,
+                response_headers: List[Tuple[str, str]],
+                exc_info: Any = None,
+            ) -> Any:
+                merged = list(response_headers) + clear_list
+                return start_response(status, merged, exc_info)
+
+            return self.app(environ, start_response_with_clear)
+
         return self.app(environ, start_response)

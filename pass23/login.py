@@ -1,4 +1,4 @@
-"""Zero-dependency 23Pass Login (OIDC + PKCE S256) helpers for Python."""
+"""Zero-dependency 23Pass Login (OIDC + PKCE S256 + RS256 JWKS verification) helpers for Python."""
 
 from __future__ import annotations
 
@@ -6,24 +6,56 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .client import DEFAULT_AUTH_ORIGIN, _normalize_strength, _satisfies_strength
+from .client import (
+    DEFAULT_AUTH_ORIGIN,
+    _SAFE_URL_OPENER,
+    _normalize_strength,
+    _satisfies_strength,
+    _validate_outbound_origin,
+)
+
+# RFC 8017 §9.2 ASN.1 DER DigestInfo prefix for SHA-256
+_RS256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
+_STRICT_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_JWKS_TTL_SECONDS = 300.0
+_JWKS_FORCED_REFRESH_COOLDOWN_SECONDS = 30.0
+_JWKS_CACHE_MAX_ISSUERS = 32
+
+_jwks_lock = threading.Lock()
+# issuer -> (keys_list, fetched_at, last_forced_refresh_at)
+_jwks_cache: "OrderedDict[str, Tuple[List[Dict[str, Any]], float, float]]" = OrderedDict()
+
+
+def clear_login_jwks_cache() -> None:
+    """Clear the cached 23Pass Login OIDC JWKS keys (useful in tests)."""
+    with _jwks_lock:
+        _jwks_cache.clear()
 
 
 def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def _b64url_decode_json(segment: str) -> Dict[str, Any]:
+def _b64url_decode_bytes(segment: str) -> bytes:
+    if not isinstance(segment, str) or not segment or not _STRICT_B64URL_RE.match(segment):
+        raise ValueError("Invalid base64url segment")
     padded = segment + "=" * (-len(segment) % 4)
-    raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+def _b64url_decode_json(segment: str) -> Dict[str, Any]:
+    raw = _b64url_decode_bytes(segment)
     parsed = json.loads(raw.decode("utf-8"))
     if not isinstance(parsed, dict):
         raise ValueError("JWT segment must decode to a JSON object")
@@ -31,7 +63,110 @@ def _b64url_decode_json(segment: str) -> Dict[str, Any]:
 
 
 def _normalize_issuer(auth_origin: Optional[str]) -> str:
-    return (auth_origin or DEFAULT_AUTH_ORIGIN).strip().rstrip("/")
+    return _validate_outbound_origin(auth_origin or DEFAULT_AUTH_ORIGIN)
+
+
+def _verify_rs256_jwk(signing_input: bytes, signature: bytes, jwk: Dict[str, Any]) -> bool:
+    """Pure-Python RFC 8017 RSASSA-PKCS1-v1_5 SHA-256 verification against an RSA JWK."""
+    if jwk.get("kty") != "RSA":
+        return False
+    use = jwk.get("use")
+    if use is not None and use != "sig":
+        return False
+    alg = jwk.get("alg")
+    if alg is not None and alg != "RS256":
+        return False
+    n_b64 = jwk.get("n")
+    e_b64 = jwk.get("e")
+    if not isinstance(n_b64, str) or not isinstance(e_b64, str):
+        return False
+    try:
+        n_bytes = _b64url_decode_bytes(n_b64)
+        e_bytes = _b64url_decode_bytes(e_b64)
+    except Exception:
+        return False
+
+    n = int.from_bytes(n_bytes, "big")
+    e = int.from_bytes(e_bytes, "big")
+    if n.bit_length() < 2048 or e < 3 or (e % 2) == 0 or e >= n:
+        return False
+
+    k = (n.bit_length() + 7) // 8
+    if len(signature) != k:
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= n:
+        return False
+
+    digest_info = _RS256_DIGEST_INFO_PREFIX + hashlib.sha256(signing_input).digest()
+    ps_len = k - len(digest_info) - 3
+    if ps_len < 8:
+        return False
+
+    m = pow(s, e, n)
+    em = m.to_bytes(k, "big")
+    expected_em = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + digest_info
+    return hmac.compare_digest(em, expected_em)
+
+
+def _fetch_login_jwks(
+    issuer: str,
+    *,
+    force_refresh: bool = False,
+    timeout_seconds: float = 5.0,
+    http_get: Optional[Callable[[str, Dict[str, str], float], Tuple[int, bytes]]] = None,
+) -> List[Dict[str, Any]]:
+    now = time.time()
+    with _jwks_lock:
+        entry = _jwks_cache.get(issuer)
+        if entry is not None:
+            keys, fetched_at, last_forced_at = entry
+            if not force_refresh and (now - fetched_at) < _JWKS_TTL_SECONDS:
+                _jwks_cache.move_to_end(issuer)
+                return list(keys)
+            if force_refresh and (now - last_forced_at) < _JWKS_FORCED_REFRESH_COOLDOWN_SECONDS:
+                _jwks_cache.move_to_end(issuer)
+                return list(keys)
+
+    jwks_url = f"{issuer}/.well-known/oidc-jwks.json"
+    headers = {"Accept": "application/json"}
+    if http_get is not None:
+        status, resp_bytes = http_get(jwks_url, headers, timeout_seconds)
+    else:
+        req = urllib.request.Request(jwks_url, headers=headers, method="GET")
+        try:
+            with _SAFE_URL_OPENER.open(req, timeout=timeout_seconds) as resp:
+                status = resp.status
+                resp_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            resp_bytes = exc.read()
+
+    if status < 200 or status >= 300:
+        raise ValueError(f"23Pass Login JWKS fetch failed (HTTP {status})")
+    try:
+        parsed = json.loads(resp_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("23Pass Login JWKS response is not valid JSON") from exc
+
+    raw_keys = parsed.get("keys") if isinstance(parsed, dict) else None
+    if not isinstance(raw_keys, list):
+        raise ValueError("23Pass Login JWKS response is missing keys array")
+    keys_list = [k for k in raw_keys if isinstance(k, dict)]
+
+    now_after = time.time()
+    with _jwks_lock:
+        prev = _jwks_cache.get(issuer)
+        prev_forced = prev[2] if prev is not None else 0.0
+        _jwks_cache[issuer] = (
+            keys_list,
+            now_after,
+            now_after if force_refresh else prev_forced,
+        )
+        _jwks_cache.move_to_end(issuer)
+        while len(_jwks_cache) > _JWKS_CACHE_MAX_ISSUERS:
+            _jwks_cache.popitem(last=False)
+    return list(keys_list)
 
 
 @dataclass(frozen=True)
@@ -189,6 +324,7 @@ def _validate_id_token_claims(
     min_strength: Optional[str] = None,
     now_ts: Optional[int] = None,
 ) -> Pass23LoginClaims:
+    """Internal claim validation helper — always verify RS256 signature via verify_login_id_token."""
     parts = id_token.strip().split(".")
     if len(parts) != 3 or not all(parts):
         raise ValueError("23Pass Login id_token is not a valid 3-part JWT")
@@ -205,19 +341,37 @@ def _validate_id_token_claims(
 
     aud_raw = payload.get("aud")
     if isinstance(aud_raw, list):
-        aud_matches = expected_client_id in [str(a) for a in aud_raw]
-        aud_str = expected_client_id if aud_matches else str(aud_raw[0] if aud_raw else "")
+        aud_list = [str(a) for a in aud_raw]
+        aud_matches = expected_client_id in aud_list
+        aud_str = expected_client_id if aud_matches else (aud_list[0] if aud_list else "")
+        multi_aud = len(aud_list) > 1
     else:
         aud_str = str(aud_raw or "")
         aud_matches = aud_str == expected_client_id
+        multi_aud = False
     if not aud_matches:
         raise ValueError("23Pass Login id_token audience mismatch")
+
+    azp_raw = payload.get("azp")
+    if multi_aud:
+        if not isinstance(azp_raw, str) or azp_raw != expected_client_id:
+            raise ValueError("23Pass Login id_token azp claim is required and must match client_id for multi-audience tokens")
+    elif azp_raw is not None:
+        if not isinstance(azp_raw, str) or azp_raw != expected_client_id:
+            raise ValueError("23Pass Login id_token azp mismatch")
 
     now = int(time.time()) if now_ts is None else int(now_ts)
     exp = int(payload.get("exp") or 0)
     iat = int(payload.get("iat") or 0)
     if exp <= now - 30:
         raise ValueError("23Pass Login id_token has expired")
+
+    if "nbf" in payload and payload["nbf"] is not None:
+        raw_nbf = payload["nbf"]
+        if isinstance(raw_nbf, bool) or not isinstance(raw_nbf, (int, float)):
+            raise ValueError("23Pass Login id_token has invalid nbf claim")
+        if int(raw_nbf) > now + 30:
+            raise ValueError("23Pass Login id_token is not yet valid (nbf)")
 
     sub = str(payload.get("sub") or "").strip()
     if not sub:
@@ -265,6 +419,68 @@ def _validate_id_token_claims(
     )
 
 
+def verify_login_id_token(
+    id_token: str,
+    *,
+    client_id: str,
+    expected_nonce: Optional[str] = None,
+    min_strength: Optional[str] = None,
+    auth_origin: Optional[str] = None,
+    now_ts: Optional[int] = None,
+    timeout_seconds: float = 5.0,
+    jwks: Optional[Dict[str, Any]] = None,
+    http_get: Optional[Callable[[str, Dict[str, str], float], Tuple[int, bytes]]] = None,
+) -> Pass23LoginClaims:
+    """Cryptographically verify a 23Pass Login RS256 ID Token against /.well-known/oidc-jwks.json."""
+    cid = client_id.strip()
+    if not cid:
+        raise ValueError("23Pass Login requires a non-empty client_id")
+    issuer = _normalize_issuer(auth_origin)
+
+    parts = id_token.strip().split(".")
+    if len(parts) != 3 or not all(parts):
+        raise ValueError("23Pass Login id_token is not a valid 3-part JWT")
+    header = _b64url_decode_json(parts[0])
+    if header.get("alg") != "RS256":
+        raise ValueError(f"Unexpected 23Pass Login id_token alg: {header.get('alg')!r} (expected 'RS256')")
+
+    kid = header.get("kid")
+    kid_str = str(kid) if isinstance(kid, str) and kid.strip() else None
+    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+    sig_bytes = _b64url_decode_bytes(parts[2])
+
+    if jwks is not None:
+        raw_keys = jwks.get("keys") if isinstance(jwks, dict) else None
+        keys = [k for k in raw_keys if isinstance(k, dict)] if isinstance(raw_keys, list) else []
+    else:
+        keys = _fetch_login_jwks(issuer, force_refresh=False, timeout_seconds=timeout_seconds, http_get=http_get)
+
+    def _select_candidates(key_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if kid_str is not None:
+            return [k for k in key_list if k.get("kid") == kid_str]
+        return list(key_list)
+
+    candidates = _select_candidates(keys)
+    if not candidates and jwks is None:
+        keys = _fetch_login_jwks(issuer, force_refresh=True, timeout_seconds=timeout_seconds, http_get=http_get)
+        candidates = _select_candidates(keys)
+
+    if not candidates:
+        raise ValueError(f"23Pass Login JWKS contains no matching signing key for kid={kid_str!r}")
+
+    if not any(_verify_rs256_jwk(signing_input, sig_bytes, k) for k in candidates):
+        raise ValueError("23Pass Login id_token RS256 signature verification failed")
+
+    return _validate_id_token_claims(
+        id_token,
+        expected_issuer=issuer,
+        expected_client_id=cid,
+        expected_nonce=expected_nonce,
+        min_strength=min_strength,
+        now_ts=now_ts,
+    )
+
+
 def exchange_login_code(
     *,
     client_id: str,
@@ -277,13 +493,15 @@ def exchange_login_code(
     auth_origin: Optional[str] = None,
     timeout_seconds: float = 8.0,
     now_ts: Optional[int] = None,
+    jwks: Optional[Dict[str, Any]] = None,
     http_post: Optional[Callable[[str, bytes, Dict[str, str], float], Tuple[int, bytes]]] = None,
+    http_get: Optional[Callable[[str, Dict[str, str], float], Tuple[int, bytes]]] = None,
 ) -> Pass23LoginTokenResult:
     """Exchange a single-use 23Pass Login authorization code + PKCE verifier at POST /oidc/token.
 
-    Per OpenID Connect Core 1.0 §3.1.3.7, the returned ID Token is received directly over TLS
-    from the Authorization Server token endpoint and validated for RS256 header, issuer,
-    audience, expiry, optional nonce, kyc_verified, and minimum assurance strength.
+    Verifies the returned ID Token's RS256 cryptographic signature against
+    `/.well-known/oidc-jwks.json` as well as issuer, audience, azp, expiry, nbf,
+    optional nonce, kyc_verified, and minimum assurance strength.
     """
     cid = client_id.strip()
     auth_code = code.strip()
@@ -323,7 +541,7 @@ def exchange_login_code(
     else:
         req = urllib.request.Request(token_url, data=form_bytes, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            with _SAFE_URL_OPENER.open(req, timeout=timeout_seconds) as resp:
                 status = resp.status
                 resp_bytes = resp.read()
         except urllib.error.HTTPError as exc:
@@ -345,13 +563,16 @@ def exchange_login_code(
     if not access_token or not id_token:
         raise ValueError("23Pass Login token response is missing access_token or id_token")
 
-    claims = _validate_id_token_claims(
+    claims = verify_login_id_token(
         id_token,
-        expected_issuer=issuer,
-        expected_client_id=cid,
+        client_id=cid,
         expected_nonce=expected_nonce,
         min_strength=min_strength,
+        auth_origin=issuer,
         now_ts=now_ts,
+        timeout_seconds=timeout_seconds,
+        jwks=jwks,
+        http_get=http_get,
     )
     return Pass23LoginTokenResult(
         access_token=access_token,
@@ -385,7 +606,7 @@ def fetch_login_userinfo(
     else:
         req = urllib.request.Request(userinfo_url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            with _SAFE_URL_OPENER.open(req, timeout=timeout_seconds) as resp:
                 status = resp.status
                 resp_bytes = resp.read()
         except urllib.error.HTTPError as exc:

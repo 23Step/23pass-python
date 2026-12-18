@@ -955,7 +955,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIsNone(ctx_bad)
         self.assertIsNotNone(resp_bad)
         self.assertEqual(resp_bad[0], 403)
-        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.2.0")
+        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.3.0")
 
         # Valid probe returns 200 with HMAC proof
         ctx_ok, resp_ok = guard.evaluate(
@@ -1640,7 +1640,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIsNotNone(cb_default)
         self.assertEqual(cb_default[0], 303)
         set_cookie = dict((k.lower(), v) for k, v in cb_default[1])["set-cookie"]
-        self.assertIn("__Host-23pass_session=v2py.", set_cookie)
+        self.assertIn("__Host-23pass_session=v3py.", set_cookie)
         self.assertNotIn("Max-Age=", set_cookie)
         raw_val = set_cookie.split(";", 1)[0].split("=", 1)[1]
         claims = guard_default._verify_cookie(raw_val, "transfers.example.com.au")
@@ -1680,6 +1680,498 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIsNotNone(claims_custom)
         self.assertGreaterEqual(claims_custom["exp"] - now_custom, 295)
         self.assertLessEqual(claims_custom["exp"] - now_custom, 305)
+
+    def test_security_canonicalization_globs_and_bypass_traversal(self):
+        # Leading // collapse, matrix params stripping, and case-insensitive protected routes
+        self.assertEqual(canonicalize_pathname("//admin"), "/admin")
+        self.assertEqual(canonicalize_pathname("/admin;v=1/users;role=a"), "/admin/users")
+
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_sec_py",
+            "hostname": "sec.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/api/**/admin", "methods": [], "gate_policy": "all_traffic", "unauth_action": "auto"},
+                {"pattern": "/users/*/settings", "methods": [], "gate_policy": "all_traffic", "unauth_action": "auto"},
+            ],
+            "bypass_paths": ["/api/public/admin"],
+            "gate_policy": "all_traffic",
+            "fail_open": False,
+        }
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_sec_py",
+                secret_key="sk_live_sec_py_secret_key",
+                local_only=True,
+                fallback_policy=policy,
+                trusted_geo_provider="cloudflare",
+                geo_lookup=False,
+            )
+        )
+        # Double-star mid-path and case-insensitive protected route match
+        for raw_p in ("/api/admin", "/api/v1/v2/ADMIN", "//api/v1;foo=1/admin", "/Users/42/Settings"):
+            ctx, resp = guard.evaluate(
+                method="GET",
+                path=raw_p,
+                query_string="",
+                scheme="https",
+                host="sec.example.com.au",
+                headers={"CF-IPCountry": "AU", "Accept": "application/json"},
+            )
+            self.assertIsNone(ctx, f"Expected deny on {raw_p}")
+            self.assertEqual(resp[0], 401, f"Expected 401 on {raw_p}")
+
+        # Exact clean bypass path succeeds
+        ctx_ok, resp_ok = guard.evaluate(
+            method="GET",
+            path="/api/public/admin",
+            query_string="",
+            scheme="https",
+            host="sec.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(resp_ok)
+        self.assertEqual(ctx_ok.decision, "bypass_path")
+
+        # Raw traversal/encoded bypass attempt MUST NOT match bypass_paths
+        for tricky in ("/api/private/../public/admin", "/api/public%2fadmin", "/api/PUBLIC/admin"):
+            ctx_b, resp_b = guard.evaluate(
+                method="GET",
+                path=tricky,
+                query_string="",
+                scheme="https",
+                host="sec.example.com.au",
+                headers={"CF-IPCountry": "AU", "Accept": "application/json"},
+            )
+            self.assertIsNone(ctx_b, f"Bypass traversal must be denied: {tricky}")
+            self.assertEqual(resp_b[0], 401)
+
+    def test_security_hardware_key_enforcement_and_callback_replay(self):
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_hwk_py",
+            "hostname": "vault.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {
+                    "pattern": "/vault/*",
+                    "methods": [],
+                    "gate_policy": "all_traffic",
+                    "require_hardware_key": True,
+                    "unauth_action": "auto",
+                },
+            ],
+            "gate_policy": "all_traffic",
+            "fail_open": False,
+        }
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_hwk_py",
+                secret_key="sk_live_hwk_py_secret_key",
+                local_only=True,
+                fallback_policy=policy,
+                trusted_geo_provider="cloudflare",
+                geo_lookup=False,
+            )
+        )
+        now = int(time.time())
+        no_hwk_tok = guard._sign_cookie(
+            {
+                "sub": "usr_no_hwk",
+                "aud": "vault.example.com.au",
+                "country": "AU",
+                "lane": "strong_id_sms_bank",
+                "strength": "strong",
+                "token_use": "session",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        )
+        ctx_no, resp_no = guard.evaluate(
+            method="GET",
+            path="/vault/keys",
+            query_string="",
+            scheme="https",
+            host="vault.example.com.au",
+            headers={"Authorization": f"Bearer {no_hwk_tok}", "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_no)
+        self.assertEqual(resp_no[0], 401)
+        body_no = json.loads(resp_no[2].decode("utf-8"))
+        self.assertEqual(body_no["error"], "23pass_hardware_key_required")
+        self.assertTrue(body_no["require_hardware_key"])
+        self.assertIn("require_hwk=1", body_no["verify_url"])
+
+        # Token with token_use=callback is rejected even if hwk=True
+        cb_tok = guard._sign_cookie(
+            {
+                "sub": "usr_cb",
+                "aud": "vault.example.com.au",
+                "country": "AU",
+                "lane": "strong_id_sms_bank",
+                "strength": "strong",
+                "hwk": True,
+                "token_use": "callback",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        )
+        ctx_cb, resp_cb = guard.evaluate(
+            method="GET",
+            path="/vault/keys",
+            query_string="",
+            scheme="https",
+            host="vault.example.com.au",
+            headers={"Authorization": f"Bearer {cb_tok}", "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_cb)
+        self.assertEqual(resp_cb[0], 401)
+
+        # Session with hwk=True succeeds
+        hwk_tok = guard._sign_cookie(
+            {
+                "sub": "usr_hwk",
+                "aud": "vault.example.com.au",
+                "country": "AU",
+                "lane": "strong_id_sms_bank",
+                "strength": "strong",
+                "hwk": True,
+                "token_use": "session",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        )
+        ctx_ok, resp_ok = guard.evaluate(
+            method="GET",
+            path="/vault/keys",
+            query_string="",
+            scheme="https",
+            host="vault.example.com.au",
+            headers={"Authorization": f"Bearer {hwk_tok}", "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(resp_ok)
+        self.assertTrue(ctx_ok.verified)
+        self.assertTrue(ctx_ok.hardware_key_verified)
+
+    def test_security_next_sanitization_asgi_websocket_body_cap_and_clear_cookies(self):
+        import asyncio
+        import io
+        from pass23 import Pass23ASGIMiddleware, Pass23WSGIMiddleware
+
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_mw_sec",
+            "hostname": "mw.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/ws/*", "methods": [], "gate_policy": "all_traffic", "unauth_action": "auto"},
+                {"pattern": "/revoked/*", "methods": [], "gate_policy": "foreign_only", "unauth_action": "auto"},
+            ],
+            "revoked_users": {"usr_revoked": int(time.time()) + 60},
+            "gate_policy": "foreign_only",
+            "fail_open": False,
+        }
+
+        def fake_opener(req, timeout=3.0):
+            return _FakeResp(
+                {
+                    "valid": True,
+                    "user_id": "usr_next",
+                    "country": "AU",
+                    "kyc_verified": True,
+                    "kyc_lane": "default_id_sms",
+                    "kyc_strength": "standard",
+                    "hardware_key_verified": True,
+                    "token_use": "callback",
+                },
+                200,
+            )
+
+        cfg = Pass23Config(
+            site_key="pk_live_mw_sec",
+            secret_key="sk_live_mw_sec_secret_key",
+            local_only=True,
+            fallback_policy=policy,
+            trusted_geo_provider="cloudflare",
+            geo_lookup=False,
+        )
+
+        # Open redirect /\\evil.com and CRLF in next are sanitized to "/"
+        guard = Pass23Guard(cfg, opener=fake_opener)
+        _, cb_resp = guard.evaluate(
+            method="GET",
+            path="/__23pass/callback",
+            query_string="pass_token=tok_1&next=%2F%5Cevil.com",
+            scheme="https",
+            host="mw.example.com.au",
+            headers={"CF-IPCountry": "AU"},
+        )
+        self.assertEqual(dict((k.lower(), v) for k, v in cb_resp[1])["location"], "/")
+
+        # ASGI WebSocket blocked with close code 4401
+        ws_called = False
+        ws_sent = []
+
+        async def dummy_app(scope, receive, send):
+            nonlocal ws_called
+            ws_called = True
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        asgi = Pass23ASGIMiddleware(dummy_app, cfg, opener=fake_opener)
+
+        async def _run_asgi_checks():
+            async def dummy_recv():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def ws_send(msg):
+                ws_sent.append(msg)
+
+            await asgi(
+                {
+                    "type": "websocket",
+                    "scheme": "wss",
+                    "path": "/ws/live",
+                    "query_string": b"",
+                    "headers": [(b"host", b"mw.example.com.au"), (b"cf-ipcountry", b"US")],
+                },
+                dummy_recv,
+                ws_send,
+            )
+            self.assertFalse(ws_called)
+            self.assertEqual(ws_sent, [{"type": "websocket.close", "code": 4401}])
+
+            # Oversized callback POST (>64KB) -> 413 even on non-canonical //__23pass/callback
+            sent_413 = []
+
+            async def big_recv():
+                return {"type": "http.request", "body": b"a" * 70000, "more_body": False}
+
+            async def send_413(msg):
+                sent_413.append(msg)
+
+            await asgi(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "scheme": "https",
+                    "path": "//__23pass/callback",
+                    "query_string": b"",
+                    "headers": [(b"host", b"mw.example.com.au")],
+                },
+                big_recv,
+                send_413,
+            )
+            self.assertEqual(sent_413[0]["status"], 413)
+
+            # Revoked cookie clear header propagated on allow response (AU domestic fastpath)
+            now = int(time.time())
+            rev_cookie = asgi.guard._sign_cookie(
+                {
+                    "sub": "usr_revoked",
+                    "aud": "mw.example.com.au",
+                    "country": "AU",
+                    "lane": "default_id_sms",
+                    "strength": "standard",
+                    "iat": now,
+                    "exp": now + 3600,
+                }
+            )
+            sent_clear = []
+
+            async def send_clear(msg):
+                sent_clear.append(msg)
+
+            await asgi(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "scheme": "https",
+                    "path": "/revoked/page",
+                    "query_string": b"",
+                    "headers": [
+                        (b"host", b"mw.example.com.au"),
+                        (b"cf-ipcountry", b"AU"),
+                        (b"cookie", f"__Host-23pass_session={rev_cookie}".encode("latin1")),
+                    ],
+                },
+                dummy_recv,
+                send_clear,
+            )
+            self.assertTrue(ws_called)
+            start_hdrs = [k.lower() for k, _ in sent_clear[0]["headers"]]
+            self.assertIn(b"set-cookie", start_hdrs)
+
+        asyncio.run(_run_asgi_checks())
+
+        # WSGI oversized callback POST -> 413
+        wsgi_statuses = []
+
+        def wsgi_app(environ, start_response):
+            start_response("200 OK", [("content-type", "text/plain")])
+            return [b"ok"]
+
+        wsgi = Pass23WSGIMiddleware(wsgi_app, cfg, opener=fake_opener)
+        wsgi(
+            {
+                "REQUEST_METHOD": "POST",
+                "PATH_INFO": "/__23pass/callback",
+                "QUERY_STRING": "",
+                "wsgi.url_scheme": "https",
+                "HTTP_HOST": "mw.example.com.au",
+                "CONTENT_LENGTH": "70000",
+                "wsgi.input": io.BytesIO(b"x" * 70000),
+            },
+            lambda st, hdrs, exc=None: wsgi_statuses.append((st, hdrs)),
+        )
+        self.assertTrue(wsgi_statuses[0][0].startswith("413"))
+
+    def test_asgi_wsgi_callback_body_cap_and_edge_geo_negative_cache(self):
+        import threading
+
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_scale",
+            "hostname": "api.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [{"pattern": "/admin/*", "methods": [], "gate_policy": "foreign_only"}],
+            "gate_policy": "foreign_only",
+            "fail_open": False,
+            "geo_token": "g1.eyJzayI6InBrX2xpdmVfcHlfc2NhbGUifQ.sig-1234567890",
+            "auth_origin": "https://auth.23pass.com.au",
+        }
+
+        # 1. ASGI rejects oversized (> 64 KiB) callback POST body with 413 and runs evaluate off event-loop thread
+        eval_threads = []
+
+        async def downstream(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        asgi_app = Pass23ASGIMiddleware(
+            downstream,
+            Pass23Config(
+                site_key="pk_live_py_scale",
+                secret_key="sk_live_py_scale",
+                local_only=True,
+                fallback_policy=policy,
+            ),
+        )
+        orig_eval = asgi_app.guard.evaluate
+
+        def tracked_eval(**kwargs):
+            eval_threads.append(threading.get_ident())
+            return orig_eval(**kwargs)
+
+        asgi_app.guard.evaluate = tracked_eval  # type: ignore[method-assign]
+
+        async def run_asgi(path: str, method: str = "GET", body: bytes = b""):
+            events = []
+            scope = {
+                "type": "http",
+                "method": method,
+                "path": path,
+                "query_string": b"",
+                "scheme": "https",
+                "headers": [(b"host", b"api.example.com.au")],
+            }
+            sent_body = False
+
+            async def receive():
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(msg):
+                events.append(msg)
+
+            await asgi_app(scope, receive, send)
+            return events
+
+        main_tid = threading.get_ident()
+        ok_events = asyncio.run(run_asgi("/public"))
+        self.assertEqual(ok_events[0]["status"], 200)
+        self.assertEqual(len(eval_threads), 1)
+        self.assertNotEqual(eval_threads[0], main_tid)
+
+        oversized_events = asyncio.run(run_asgi("/__23pass/callback", method="POST", body=b"x" * (65 * 1024)))
+        self.assertEqual(oversized_events[0]["status"], 413)
+
+        # 2. WSGI also rejects > 64 KiB callback POST with 413
+        wsgi_app = Pass23WSGIMiddleware(
+            lambda environ, start_response: [b"ok"],
+            Pass23Config(
+                site_key="pk_live_py_scale",
+                secret_key="sk_live_py_scale",
+                local_only=True,
+                fallback_policy=policy,
+            ),
+        )
+        captured_status = []
+        wsgi_body = list(
+            wsgi_app(
+                {
+                    "REQUEST_METHOD": "POST",
+                    "PATH_INFO": "/__23pass/callback",
+                    "QUERY_STRING": "",
+                    "wsgi.url_scheme": "https",
+                    "HTTP_HOST": "api.example.com.au",
+                    "CONTENT_LENGTH": str(70 * 1024),
+                },
+                lambda status, headers: captured_status.append(status),
+            )
+        )
+        self.assertTrue(captured_status[0].startswith("413"))
+        self.assertIn(b"callback_payload_too_large", wsgi_body[0])
+
+        # 3. Edge Geo negative caching + policy sync failure backoff
+        geo_attempts = 0
+        policy_attempts = 0
+
+        def failing_opener(req, timeout=2.5):
+            nonlocal geo_attempts, policy_attempts
+            if req.full_url.endswith("/api/v1/policy"):
+                policy_attempts += 1
+                raise OSError("upstream down")
+            if req.full_url.endswith("/api/v1/geo"):
+                geo_attempts += 1
+                raise OSError("geo outage")
+            raise AssertionError(req.full_url)
+
+        guard_backoff = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_scale",
+                secret_key="sk_live_py_scale",
+            ),
+            opener=failing_opener,
+        )
+        guard_backoff.sync_policy()
+        guard_backoff.sync_policy()  # suppressed by failure backoff!
+        self.assertEqual(policy_attempts, 1)
+
+        guard_geo = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_scale",
+                secret_key="sk_live_py_scale",
+                local_only=False,
+                fallback_policy=policy,
+            ),
+            opener=failing_opener,
+        )
+        self.assertIsNone(guard_geo._lookup_edge_geo("203.0.113.0/24", policy))
+        self.assertIsNone(guard_geo._lookup_edge_geo("203.0.113.0/24", policy))
+        self.assertEqual(geo_attempts, 1)
 
 
 if __name__ == "__main__":

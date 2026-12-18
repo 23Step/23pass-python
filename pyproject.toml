@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pass23"
-version = "2.2.0"
-description = "Official 23Pass Australian Identity SDK & Middleware (Route Guard ASGI/WSGI, Action Widget Verify API & 23Pass Login OIDC/PKCE)"
+version = "2.3.0"
+description = "Official 23Pass Australian Identity SDK & Middleware (23Pass Identity Sessions & Webhooks, Route Guard ASGI/WSGI, Action Widget Verify API & 23Pass Login OIDC/PKCE)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "23Pass", email = "support@23pass.com.au" }]
-keywords = ["23pass", "23pass-login", "australia", "identity", "oidc", "pkce", "3fa", "fastapi", "flask", "django", "asgi", "wsgi", "security"]
+keywords = ["23pass", "23pass-identity", "23pass-login", "australia", "identity", "kyc", "webhooks", "oidc", "pkce", "3fa", "fastapi", "flask", "django", "asgi", "wsgi", "security"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
