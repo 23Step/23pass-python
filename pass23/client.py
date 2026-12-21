@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 DEFAULT_AUTH_ORIGIN = "https://auth.23pass.com"
 SDK_NAME = "pass23-python"
-SDK_VERSION = "2.3.0"
+SDK_VERSION = "2.4.0"
 SESSION_COOKIE_NAME = "__Host-23pass_session"
 DEV_SESSION_COOKIE_NAME = "23pass_session"
 CALLBACK_PATH = "/__23pass/callback"
@@ -190,7 +190,7 @@ def _parse_positive_int(raw: Optional[str]) -> Optional[int]:
     if not raw:
         return None
     s = raw.strip()
-    if s.isdigit():
+    if s.isascii() and s.isdigit():
         val = int(s)
         if val > 0:
             return val
@@ -378,10 +378,10 @@ def _resolve_trusted_client_ip(
             return real_ip
         return parsed_peer
 
+    # Parity with @23pass/node: never fall back to spoofable CF-Connecting-IP when trusted_geo_provider is unpinned.
     return (
         _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
         or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
-        or _normalize_ip_to_geo_prefix(lower_headers.get("cf-connecting-ip"))
     )
 
 
@@ -468,14 +468,20 @@ def _resolve_effective_scheme_and_host(
 ) -> Tuple[str, str]:
     eff_scheme = (scheme or "https").lower()
     eff_host = host or "localhost"
-    raw_fwd_host = (lower_headers.get("x-forwarded-host") or "").split(",")[0].strip()
-    raw_fwd_proto = (lower_headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    fwd_host_parts = [p.strip() for p in (lower_headers.get("x-forwarded-host") or "").split(",") if p.strip()]
+    raw_fwd_host = fwd_host_parts[-1] if fwd_host_parts else ""
+    fwd_proto_parts = [
+        p.strip().lower() for p in (lower_headers.get("x-forwarded-proto") or "").split(",") if p.strip()
+    ]
+    raw_fwd_proto = fwd_proto_parts[-1] if fwd_proto_parts else ""
+    is_policy_non_local = bool(policy_hostname and not _is_local_hostname(policy_hostname))
 
     trusted_host_applied = False
     if raw_fwd_host and _is_safe_host_header(raw_fwd_host):
         if trust_forwarded_host:
-            eff_host = raw_fwd_host
-            trusted_host_applied = True
+            if not is_policy_non_local or not _is_local_hostname(raw_fwd_host):
+                eff_host = raw_fwd_host
+                trusted_host_applied = True
         elif policy_hostname:
             norm_fwd = _normalize_hostname(raw_fwd_host)
             norm_policy = _normalize_hostname(policy_hostname)
@@ -574,6 +580,7 @@ class Pass23Config:
     trust_forwarded_host: bool = False
     trusted_geo_provider: str = "auto"
     geo_lookup: bool = True
+    fail_closed_on_geo_lookup_error: bool = False
     geo_lookup_timeout_seconds: float = 0.8
     geo_cache_ttl_seconds: int = 900
     geo_cache_max_entries: int = 4096
@@ -617,7 +624,7 @@ class Pass23RequestContext:
     clear_cookies: List[Tuple[str, str]] = field(default_factory=list)
 
 
-_RAW_SUSPICIOUS_PATH_RE = re.compile(r"\.\.|\\|%2e|%2f|%5c|;", re.IGNORECASE)
+_RAW_SUSPICIOUS_PATH_RE = re.compile(r"\.\.|\\|%25|%2e|%2f|%5c|%00|\x00|;", re.IGNORECASE)
 
 
 def has_suspicious_raw_path_syntax(raw_path: str) -> bool:
@@ -1202,7 +1209,7 @@ class Pass23Guard:
             return None
         ts_raw, nonce, sig_raw = parts[1], parts[2], parts[3]
         if (
-            not ts_raw.isdigit()
+            not (ts_raw.isascii() and ts_raw.isdigit())
             or len(ts_raw) < 9
             or len(ts_raw) > 12
             or not _PROBE_NONCE_RE.match(nonce)
@@ -1275,10 +1282,14 @@ class Pass23Guard:
         headers: Dict[str, str],
         body_bytes: bytes = b"",
         peer_ip: Optional[str] = None,
+        raw_path: Optional[str] = None,
     ) -> Tuple[Optional[Pass23RequestContext], Optional[Tuple[int, List[Tuple[str, str]], bytes]]]:
         lower_headers = {k.lower(): v for k, v in headers.items()}
         policy = self.sync_policy(force=False)
         canonical = canonicalize_pathname(path)
+        raw_path_is_suspicious = has_suspicious_raw_path_syntax(path) or (
+            raw_path is not None and has_suspicious_raw_path_syntax(raw_path)
+        )
 
         # Authenticated 23Pass integration probe (unauthenticated/invalid probes silently fall through)
         if method.upper() == "GET" and canonical == CALLBACK_PATH:
@@ -1421,7 +1432,11 @@ class Pass23Guard:
             cb_country = country
             cb_geo_conflict = geo_conflict
             cb_asns = list(asns)
-            cb_edge_is_au_vpn = False
+            cb_edge_is_au_vpn = (
+                not used_dev_geo
+                and provider in ("cloudflare", "auto")
+                and lower_headers.get("x-23pass-cf-au-vpn", "").strip() == "1"
+            )
             cb_block_au_vpns = bool(policy.get("block_au_vpns", True))
             cb_public_prefix = (
                 cb_client_ip_info[1]
@@ -1437,11 +1452,24 @@ class Pass23Guard:
             if (
                 cb_geo_lookup_enabled
                 and not used_dev_geo
+                and provider == "auto"
+                and cb_public_prefix is None
+                and cb_country == "AU"
+            ):
+                cb_country = "XX"
+            if (
+                cb_geo_lookup_enabled
+                and not used_dev_geo
                 and provider != "none"
                 and cb_public_prefix is not None
                 and (
                     provider in ("edge", "auto")
-                    or (cb_is_pinned_cdn and cb_country == "AU" and cb_block_au_vpns and len(cb_asns) == 0)
+                    or (
+                        cb_is_pinned_cdn
+                        and cb_country == "AU"
+                        and cb_block_au_vpns
+                        and not cb_edge_is_au_vpn
+                    )
                 )
             ):
                 cb_edge_hit = self._lookup_edge_geo(cb_public_prefix, policy)
@@ -1453,7 +1481,7 @@ class Pass23Guard:
                         cb_asns = []
                     if e_asn is not None and e_asn not in cb_asns:
                         cb_asns.append(e_asn)
-                    cb_edge_is_au_vpn = e_vpn
+                    cb_edge_is_au_vpn = cb_edge_is_au_vpn or e_vpn
             cb_au_vpn_asns, _ = self._get_compiled_policy_helpers(policy)
             cb_is_au_vpn = cb_country == "AU" and cb_block_au_vpns and (
                 cb_edge_is_au_vpn or any(a in cb_au_vpn_asns for a in cb_asns)
@@ -1509,7 +1537,9 @@ class Pass23Guard:
                     ).encode("utf-8"),
                 )
             is_local = self.config.allow_insecure_local_cookie or (
-                eff_scheme == "http" and _is_local_hostname(eff_host)
+                eff_scheme == "http"
+                and _is_local_hostname(eff_host)
+                and _is_local_hostname(expected_host)
             )
             cookie_name = DEV_SESSION_COOKIE_NAME if is_local else SESSION_COOKIE_NAME
             cookie_parts = [f"{cookie_name}={sealed}", "Path=/"]
@@ -1540,7 +1570,7 @@ class Pass23Guard:
 
         route_label = str(matched_rule.get("pattern")) if matched_rule else "/*"
 
-        if not has_suspicious_raw_path_syntax(path):
+        if not raw_path_is_suspicious:
             for bp in policy.get("bypass_paths") or []:
                 if _match_pattern(canonical, str(bp), case_insensitive=False):
                     return Pass23RequestContext(False, "bypass_path", country, asn, route_label), None
@@ -1578,7 +1608,12 @@ class Pass23Guard:
         resolved_country = country
         resolved_geo_conflict = geo_conflict
         resolved_asns = list(asns)
-        edge_is_au_vpn = False
+        edge_is_au_vpn = (
+            not used_dev_geo
+            and provider in ("cloudflare", "auto")
+            and lower_headers.get("x-23pass-cf-au-vpn", "").strip() == "1"
+        )
+        geo_lookup_failed_closed = False
         block_au_vpns = bool(policy.get("block_au_vpns", True))
         is_pinned_cdn = provider in ("cloudflare", "vercel", "cloudfront", "gcp")
         geo_lookup_enabled = (
@@ -1587,6 +1622,15 @@ class Pass23Guard:
             and bool(str(policy.get("geo_token") or "").strip())
         )
         public_prefix = client_ip_info[1] if (client_ip_info is not None and not client_ip_info[2]) else None
+        if (
+            geo_lookup_enabled
+            and not used_dev_geo
+            and provider == "auto"
+            and public_prefix is None
+            and resolved_country == "AU"
+        ):
+            resolved_country = "XX"
+            geo_lookup_failed_closed = True
         needs_edge_lookup = (
             geo_lookup_enabled
             and not used_dev_geo
@@ -1594,7 +1638,12 @@ class Pass23Guard:
             and public_prefix is not None
             and (
                 provider in ("edge", "auto")
-                or (is_pinned_cdn and resolved_country == "AU" and block_au_vpns and len(resolved_asns) == 0)
+                or (
+                    is_pinned_cdn
+                    and resolved_country == "AU"
+                    and block_au_vpns
+                    and not edge_is_au_vpn
+                )
             )
         )
         if needs_edge_lookup and public_prefix is not None:
@@ -1607,9 +1656,14 @@ class Pass23Guard:
                     resolved_asns = []
                 if edge_asn is not None and edge_asn not in resolved_asns:
                     resolved_asns.append(edge_asn)
-                edge_is_au_vpn = edge_vpn
-            elif provider == "edge" or (provider == "auto" and not fail_open):
+                edge_is_au_vpn = edge_is_au_vpn or edge_vpn
+            elif (
+                provider == "edge"
+                or (provider == "auto" and not fail_open)
+                or (is_pinned_cdn and self.config.fail_closed_on_geo_lookup_error and not fail_open)
+            ):
                 resolved_country = "XX"
+                geo_lookup_failed_closed = True
 
         au_vpn_asns = compiled_au_vpn_asns
         matched_vpn_asn = next((a for a in resolved_asns if a in au_vpn_asns), None)
@@ -1633,7 +1687,9 @@ class Pass23Guard:
                 k, v = part.split("=", 1)
                 cookies[k.strip()] = v.strip()
         allow_dev_cookie = self.config.allow_insecure_local_cookie or (
-            eff_scheme == "http" and _is_local_hostname(eff_host)
+            eff_scheme == "http"
+            and _is_local_hostname(eff_host)
+            and _is_local_hostname(expected_host)
         )
         raw_cookie = cookies.get(SESSION_COOKIE_NAME) or (
             cookies.get(DEV_SESSION_COOKIE_NAME) if allow_dev_cookie else None
@@ -1690,7 +1746,7 @@ class Pass23Guard:
                     )
                 claim_lane = str(claims.get("lane", "default_id_sms"))
                 if claim_lane in _BREAK_GLASS_SESSION_LANES:
-                    if jumped or has_suspicious_raw_path_syntax(path):
+                    if jumped or raw_path_is_suspicious:
                         continue
                     raw_allowed = claims.get("allowed_routes")
                     allowed_routes = (
@@ -1833,7 +1889,11 @@ class Pass23Guard:
             else (
                 "all_traffic"
                 if gate_policy == "all_traffic"
-                else ("au_vpn" if is_au_vpn else "foreign_ip")
+                else (
+                    "au_vpn"
+                    if is_au_vpn
+                    else ("geo_unverified" if geo_lookup_failed_closed else "foreign_ip")
+                )
             )
         )
         params = urllib.parse.urlencode(params_dict)

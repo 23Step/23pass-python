@@ -266,6 +266,87 @@ class TestPass23Login(unittest.TestCase):
                 auth_origin="http://evil.example.com",
             )
 
+    def test_hardware_key_email_and_records_match_claims(self) -> None:
+        now = int(time.time())
+        hwk_req = create_login_request(
+            client_id="p23oidc_4fa",
+            redirect_uri="https://bank.example.com.au/cb",
+            scope="openid profile email pass23:assurance",
+            min_strength="strong",
+            require_hardware_key=True,
+        )
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(hwk_req.authorize_url).query)
+        self.assertEqual(qs["scope"], ["openid profile email pass23:assurance"])
+        self.assertEqual(qs["acr_values"], ["urn:23pass:strength:strong:hwk"])
+
+        aal3_url = build_login_url(
+            client_id="p23oidc_4fa",
+            redirect_uri="https://bank.example.com.au/cb",
+            code_challenge="chal",
+            state="st",
+            require_hardware_key=True,
+        )
+        self.assertEqual(
+            urllib.parse.parse_qs(urllib.parse.urlparse(aal3_url).query)["acr_values"],
+            ["urn:23pass:aal:3"],
+        )
+
+        jwks = _test_jwks("oidc-4fa")
+        no_hwk = _sign_rs256_jwt(
+            {"alg": "RS256", "kid": "oidc-4fa"},
+            {
+                "iss": "https://auth.23pass.com",
+                "sub": "p23_no_hwk",
+                "aud": "p23oidc_4fa",
+                "iat": now,
+                "exp": now + 600,
+                "kyc_verified": True,
+                "kyc_strength": "strong",
+                "hardware_key_verified": False,
+                "records_match_status": "match",
+                "country": "AU",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "hardware_key_verified"):
+            verify_login_id_token(
+                no_hwk,
+                client_id="p23oidc_4fa",
+                require_hardware_key=True,
+                now_ts=now,
+                jwks=jwks,
+            )
+
+        with_hwk_email = _sign_rs256_jwt(
+            {"alg": "RS256", "kid": "oidc-4fa"},
+            {
+                "iss": "https://auth.23pass.com",
+                "sub": "p23_4fa_user",
+                "aud": "p23oidc_4fa",
+                "iat": now,
+                "exp": now + 600,
+                "acr": "urn:23pass:strength:strong:hwk",
+                "kyc_verified": True,
+                "kyc_strength": "strong",
+                "hardware_key_verified": True,
+                "records_match_status": "match",
+                "country": "AU",
+                "email": "alice@bank.example.com.au",
+                "email_verified": True,
+            },
+        )
+        claims = verify_login_id_token(
+            with_hwk_email,
+            client_id="p23oidc_4fa",
+            min_strength="strong",
+            require_hardware_key=True,
+            now_ts=now,
+            jwks=jwks,
+        )
+        self.assertTrue(claims.hardware_key_verified)
+        self.assertEqual(claims.records_match_status, "match")
+        self.assertEqual(claims.email, "alice@bank.example.com.au")
+        self.assertIs(claims.email_verified, True)
+
 
 if __name__ == "__main__":
     unittest.main()

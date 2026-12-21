@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pass23"
-version = "2.3.0"
+version = "2.4.0"
 description = "Official 23Pass Australian Identity SDK & Middleware (23Pass Identity Sessions & Webhooks, Route Guard ASGI/WSGI, Action Widget Verify API & 23Pass Login OIDC/PKCE)"
 readme = "README.md"
 requires-python = ">=3.9"

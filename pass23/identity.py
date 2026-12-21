@@ -11,6 +11,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+from .client import _SAFE_URL_OPENER, _validate_outbound_origin
+
 DEFAULT_IDENTITY_API_ORIGIN = "https://app.23pass.com.au"
 
 
@@ -34,7 +36,7 @@ def _api_request(
     clean_key = (secret_key or "").strip()
     if not clean_key:
         raise ValueError("23Pass Identity requires a non-empty secret_key")
-    base = (api_origin or DEFAULT_IDENTITY_API_ORIGIN).strip().rstrip("/")
+    base = _validate_outbound_origin(api_origin or DEFAULT_IDENTITY_API_ORIGIN)
     url = f"{base}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(
@@ -45,11 +47,11 @@ def _api_request(
             "Authorization": f"Bearer {clean_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "pass23-python/2.3.0",
+            "User-Agent": "pass23-python/2.4.0",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _SAFE_URL_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
@@ -84,7 +86,7 @@ def create_identity_session(
     webhook_url: Optional[str] = None,
     client_reference_id: Optional[str] = None,
     metadata: Optional[Dict[str, str]] = None,
-    dvs_mode: Optional[str] = None,
+    options: Optional[Dict[str, Any]] = None,
     expires_in_minutes: Optional[int] = None,
     api_origin: str = DEFAULT_IDENTITY_API_ORIGIN,
     timeout: float = 10.0,
@@ -119,8 +121,8 @@ def create_identity_session(
         payload["client_reference_id"] = client_reference_id
     if metadata:
         payload["metadata"] = metadata
-    if dvs_mode:
-        payload["options"] = {"dvs_check": {"mode": dvs_mode}}
+    if options:
+        payload["options"] = options
     if expires_in_minutes is not None:
         payload["expires_in_minutes"] = expires_in_minutes
 
@@ -239,7 +241,7 @@ def verify_webhook_signature(
         key, val = part.split("=", 1)
         key = key.strip()
         val = val.strip()
-        if key == "t" and val.isdigit():
+        if key == "t" and val.isascii() and val.isdigit():
             timestamp = int(val)
         elif key == "v1" and val:
             signatures.append(val.lower())

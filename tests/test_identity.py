@@ -44,19 +44,19 @@ class TestPass23Identity(unittest.TestCase):
                 }
             )
 
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with patch("pass23.identity._SAFE_URL_OPENER.open", side_effect=fake_urlopen):
             created = pass23.create_identity_session(
                 secret_key="sk_live_py_123456",
                 type="document_selfie",
                 min_age=18,
                 return_url="https://app.example.com.au/done",
-                dvs_mode="if_available",
+                options={"allow_returning_passkey": True},
             )
             self.assertEqual(created["id"], "ids_py_01")
             self.assertEqual(captured[0]["method"], "POST")
             self.assertEqual(captured[0]["auth"], "Bearer sk_live_py_123456")
             self.assertEqual(
-                captured[0]["body"]["options"], {"dvs_check": {"mode": "if_available"}}
+                captured[0]["body"]["options"], {"allow_returning_passkey": True}
             )
 
             fetched = pass23.get_identity_session(
@@ -89,6 +89,13 @@ class TestPass23Identity(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIsNone(reason)
 
+        # Unicode superscript digits in timestamp must fail cleanly without ValueError
+        ok_unicode, reason_unicode = pass23.verify_webhook_signature(
+            raw_body, f"t=176500000\u00b2,v1={sig_hex}", secret, now_unix_seconds=ts + 10
+        )
+        self.assertFalse(ok_unicode)
+        self.assertIsNotNone(reason_unicode)
+
         bad_ok, bad_reason = pass23.verify_webhook_signature(
             raw_body + "x", header, secret, now_unix_seconds=ts + 10
         )
@@ -100,6 +107,19 @@ class TestPass23Identity(unittest.TestCase):
         )
         self.assertFalse(stale_ok)
         self.assertEqual(stale_reason, "timestamp_out_of_tolerance")
+
+    def test_identity_api_rejects_insecure_origin(self):
+        with self.assertRaises(ValueError):
+            pass23.create_identity_session(
+                secret_key="sk_live_py_123456",
+                api_origin="http://evil.example.com",
+            )
+        with self.assertRaises(ValueError):
+            pass23.get_identity_session(
+                secret_key="sk_live_py_123456",
+                session_id="ids_py_01",
+                api_origin="file:///etc/passwd",
+            )
 
 
 if __name__ == "__main__":

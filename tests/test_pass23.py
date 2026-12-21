@@ -695,7 +695,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
         return_to = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)["return_to"][0]
         self.assertEqual(return_to, "https://portal.example.com.au/vault/keys")
 
-        # 5. IP CIDR allowlist allows trusted office CIDR
+        # 5. IP CIDR allowlist rejects spoofed CF-Connecting-IP on unpinned origin, allows real peer_ip
         ctx, resp = guard.evaluate(
             method="GET",
             path="/vault/keys",
@@ -704,8 +704,47 @@ class Pass23PythonSdkTests(unittest.TestCase):
             host="portal.example.com.au",
             headers={"CF-Connecting-IP": "203.0.113.42", "Accept": "text/html"},
         )
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp[0], 302)
+
+        ctx, resp = guard.evaluate(
+            method="GET",
+            path="/vault/keys",
+            query_string="",
+            scheme="https",
+            host="portal.example.com.au",
+            peer_ip="203.0.113.42",
+            headers={"Accept": "text/html"},
+        )
         self.assertIsNone(resp)
         self.assertEqual(ctx.decision, "ip_allowlist")
+
+        # 6. Unicode superscript digits (e.g. '²') in X-Client-ASN or X-23Pass-Probe never crash with ValueError
+        ctx_probe, resp_probe = guard.evaluate(
+            method="GET",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="portal.example.com.au",
+            headers={
+                "X-Client-ASN": "12\u00b23",
+                "X-23Pass-Probe": "170000000\u00b2.deadbeef",
+                "Accept": "text/html",
+            },
+        )
+        self.assertIsNotNone(resp_probe)
+        self.assertEqual(resp_probe[0], 403)
+        ctx_pub, resp_pub = guard.evaluate(
+            method="GET",
+            path="/public",
+            query_string="",
+            scheme="https",
+            host="portal.example.com.au",
+            headers={"X-Client-ASN": "12\u00b23", "Accept": "text/html"},
+        )
+        self.assertIsNone(resp_pub)
+        self.assertIsNotNone(ctx_pub)
+        self.assertIsNone(ctx_pub.asn)
 
     def test_asgi_middleware_blocks_unverified_and_allows_public(self):
         policy = {
@@ -955,7 +994,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIsNone(ctx_bad)
         self.assertIsNotNone(resp_bad)
         self.assertEqual(resp_bad[0], 403)
-        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.3.0")
+        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.4.0")
 
         # Valid probe returns 200 with HMAC proof
         ctx_ok, resp_ok = guard.evaluate(
@@ -1570,8 +1609,31 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIsNone(resp_host)
         self.assertTrue(ctx_host.verified)
 
-        # Local http://localhost still accepts 23pass_session
-        ctx_local, resp_local = guard.evaluate(
+        # Non-local production tenant (`bank.example.com.au`) rejects unprefixed `23pass_session`
+        # even if internal proxy forwards `http://localhost:8000` unless allow_insecure_local_cookie=True
+        ctx_downgraded, resp_downgraded = guard.evaluate(
+            method="GET",
+            path="/admin/panel",
+            query_string="",
+            scheme="http",
+            host="localhost:8000",
+            headers={"Cookie": f"23pass_session={sealed}", "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_downgraded)
+        self.assertEqual(resp_downgraded[0], 401)
+
+        # Explicit allow_insecure_local_cookie=True accepts 23pass_session on http://localhost
+        local_guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_dev_gate_py",
+                secret_key="sk_live_dev_gate_py_secret",
+                local_only=True,
+                allow_insecure_local_cookie=True,
+                trusted_geo_provider="cloudflare",
+                fallback_policy=policy,
+            )
+        )
+        ctx_local, resp_local = local_guard.evaluate(
             method="GET",
             path="/admin/panel",
             query_string="",
@@ -2172,6 +2234,213 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIsNone(guard_geo._lookup_edge_geo("203.0.113.0/24", policy))
         self.assertIsNone(guard_geo._lookup_edge_geo("203.0.113.0/24", policy))
         self.assertEqual(geo_attempts, 1)
+
+        # 4. Edge X-23Pass-CF-AU-VPN header and opt-in fail_closed_on_geo_lookup_error
+        cf_policy = {
+            **policy,
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [{"pattern": "/banking/*", "methods": [], "gate_policy": "foreign_only"}],
+            "gate_policy": "foreign_only",
+            "block_au_vpns": True,
+            "fail_open": False,
+            "geo_token": "g1.py.test",
+            "au_vpn_asns": [9009],
+        }
+        guard_cf = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_scale",
+                secret_key="sk_live_py_scale",
+                trusted_geo_provider="cloudflare",
+                fallback_policy=cf_policy,
+            ),
+            opener=failing_opener,
+        )
+        ctx_vpn, resp_vpn = guard_cf.evaluate(
+            method="GET",
+            path="/banking/accounts",
+            query_string="",
+            scheme="https",
+            host="api.example.com.au",
+            headers={
+                "accept": "text/html",
+                "cf-ipcountry": "AU",
+                "cf-connecting-ip": "103.216.220.102",
+                "x-23pass-cf-au-vpn": "1",
+            },
+        )
+        self.assertIsNone(ctx_vpn)
+        self.assertIsNotNone(resp_vpn)
+        self.assertEqual(resp_vpn[0], 302)
+        self.assertIn("reason=au_vpn", dict(resp_vpn[1])["location"])
+
+        guard_cf_strict = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_scale",
+                secret_key="sk_live_py_scale",
+                trusted_geo_provider="cloudflare",
+                fail_closed_on_geo_lookup_error=True,
+                fallback_policy=cf_policy,
+            ),
+            opener=failing_opener,
+        )
+        ctx_fc, resp_fc = guard_cf_strict.evaluate(
+            method="GET",
+            path="/banking/accounts",
+            query_string="",
+            scheme="https",
+            host="api.example.com.au",
+            headers={
+                "accept": "text/html",
+                "cf-ipcountry": "AU",
+                "cf-connecting-ip": "1.128.0.1",
+            },
+        )
+        self.assertIsNone(ctx_fc)
+        self.assertIsNotNone(resp_fc)
+        self.assertEqual(resp_fc[0], 302)
+        self.assertIn("reason=geo_unverified", dict(resp_fc[1])["location"])
+
+    def test_security_pass_asgi_raw_path_duplicate_headers_asn_spoof_and_auto_fail_closed(self):
+        import asyncio
+        import json
+
+        geo_calls = []
+
+        class _GeoResp:
+            status = 200
+
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def read(self, _n: int = -1) -> bytes:
+                return self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def mock_opener(req, timeout=5):
+            if "/api/v1/geo" in req.full_url:
+                geo_calls.append(req.full_url)
+                return _GeoResp(json.dumps({"country": "AU", "asn": 212238, "is_au_vpn": True}).encode("utf-8"))
+            raise RuntimeError("unexpected")
+
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_secpass",
+            "hostname": "bank.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/banking/*", "methods": [], "gate_policy": "foreign_only", "unauth_action": "auto"}
+            ],
+            "bypass_paths": ["/banking/public/*"],
+            "gate_policy": "foreign_only",
+            "min_identity_strength": "standard",
+            "session_ttl_days": 30,
+            "block_au_vpns": True,
+            "fail_open": False,
+            "geo_token": "g1.py.secpass",
+            "au_vpn_asns": [212238],
+        }
+
+        # 1. Spoofed X-Client-ASN MUST NOT suppress /api/v1/geo AU-VPN lookup on pinned CDN
+        guard_cf = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_secpass",
+                secret_key="sk_live_py_secpass",
+                trusted_geo_provider="vercel",
+                local_only=False,
+                fallback_policy=policy,
+            ),
+            opener=mock_opener,
+        )
+        ctx_spoof, resp_spoof = guard_cf.evaluate(
+            method="GET",
+            path="/banking/accounts",
+            query_string="",
+            scheme="https",
+            host="bank.example.com.au",
+            headers={
+                "X-Vercel-IP-Country": "AU",
+                "X-Forwarded-For": "103.216.220.5",
+                "X-Client-ASN": "1221",
+                "Accept": "application/json",
+            },
+        )
+        self.assertEqual(len(geo_calls), 1)
+        self.assertIsNone(ctx_spoof)
+        self.assertEqual(resp_spoof[0], 401)
+
+        # 2. Auto mode with geo_token and private/missing IP fails closed on spoofed CF-IPCountry: AU
+        guard_auto = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_secpass",
+                secret_key="sk_live_py_secpass",
+                trusted_geo_provider="auto",
+                local_only=False,
+                fallback_policy=policy,
+            ),
+            opener=mock_opener,
+        )
+        ctx_auto, resp_auto = guard_auto.evaluate(
+            method="GET",
+            path="/banking/accounts",
+            query_string="",
+            scheme="https",
+            host="bank.example.com.au",
+            headers={
+                "CF-IPCountry": "AU",
+                "X-Forwarded-For": "10.0.0.5",
+                "Accept": "application/json",
+            },
+        )
+        self.assertIsNone(ctx_auto)
+        self.assertEqual(resp_auto[0], 401)
+        self.assertIn(b"reason=geo_unverified", resp_auto[2])
+
+        # 3. ASGI middleware joins duplicate Cookie headers and inspects raw_path for %2e/%25 bypass tricks
+        from pass23.middleware import Pass23ASGIMiddleware
+
+        upstream_called = False
+
+        async def downstream_app(scope, receive, send):
+            nonlocal upstream_called
+            upstream_called = True
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        mw = Pass23ASGIMiddleware(downstream_app, guard_auto.config, opener=mock_opener)
+        sent_messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg):
+            sent_messages.append(msg)
+
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "scheme": "https",
+            "path": "/banking/public/ok",
+            "raw_path": b"/banking/public/%252e%252e/public/ok",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"bank.example.com.au"),
+                (b"accept", b"application/json"),
+                (b"cf-ipcountry", b"US"),
+                (b"cookie", b"a=1"),
+                (b"cookie", b"b=2"),
+            ],
+        }
+        asyncio.run(mw(scope, receive, send))
+        self.assertFalse(upstream_called)
+        self.assertEqual(sent_messages[0]["status"], 401)
 
 
 if __name__ == "__main__":

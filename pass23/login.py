@@ -203,6 +203,10 @@ class Pass23LoginClaims:
     acr: Optional[str] = None
     amr: List[str] = field(default_factory=list)
     verified_factors: List[str] = field(default_factory=list)
+    records_match_status: Optional[str] = None
+    hardware_key_verified: bool = False
+    email: Optional[str] = None
+    email_verified: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -235,6 +239,7 @@ def build_login_url(
     nonce: Optional[str] = None,
     scope: str = "openid profile pass23:assurance",
     min_strength: Optional[str] = None,
+    require_hardware_key: bool = False,
     prompt: Optional[str] = None,
     auth_origin: Optional[str] = None,
 ) -> str:
@@ -270,7 +275,10 @@ def build_login_url(
         params.append(("nonce", nonce.strip()))
     if min_strength:
         normalized = _normalize_strength(min_strength, "lite")
-        params.append(("acr_values", f"urn:23pass:strength:{normalized}"))
+        acr_val = f"urn:23pass:strength:{normalized}:hwk" if require_hardware_key else f"urn:23pass:strength:{normalized}"
+        params.append(("acr_values", acr_val))
+    elif require_hardware_key:
+        params.append(("acr_values", "urn:23pass:aal:3"))
     if prompt and prompt.strip():
         params.append(("prompt", prompt.strip()))
 
@@ -283,6 +291,7 @@ def create_login_request(
     redirect_uri: str,
     scope: str = "openid profile pass23:assurance",
     min_strength: Optional[str] = None,
+    require_hardware_key: bool = False,
     prompt: Optional[str] = None,
     state: Optional[str] = None,
     nonce: Optional[str] = None,
@@ -301,6 +310,7 @@ def create_login_request(
         nonce=resolved_nonce,
         scope=scope,
         min_strength=min_strength,
+        require_hardware_key=require_hardware_key,
         prompt=prompt,
         auth_origin=issuer,
     )
@@ -322,6 +332,7 @@ def _validate_id_token_claims(
     expected_client_id: str,
     expected_nonce: Optional[str] = None,
     min_strength: Optional[str] = None,
+    require_hardware_key: bool = False,
     now_ts: Optional[int] = None,
 ) -> Pass23LoginClaims:
     """Internal claim validation helper — always verify RS256 signature via verify_login_id_token."""
@@ -393,6 +404,23 @@ def _validate_id_token_claims(
                 f"23Pass Login assurance strength '{kyc_strength}' does not meet required '{req_strength}'"
             )
 
+    hardware_key_verified = payload.get("hardware_key_verified") is True
+    if require_hardware_key and not hardware_key_verified:
+        raise ValueError(
+            "23Pass Login requires a verified physical FIDO2 security key (hardware_key_verified)"
+        )
+
+    raw_records_match = payload.get("records_match_status")
+    records_match_status = (
+        raw_records_match
+        if raw_records_match in ("none", "no_match", "close_match", "match")
+        else None
+    )
+    raw_email = payload.get("email")
+    parsed_email = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
+    raw_email_verified = payload.get("email_verified")
+    parsed_email_verified = raw_email_verified if isinstance(raw_email_verified, bool) else None
+
     amr_raw = payload.get("amr")
     factors_raw = payload.get("verified_factors")
     auth_time_raw = payload.get("auth_time")
@@ -416,6 +444,10 @@ def _validate_id_token_claims(
             if isinstance(factors_raw, list)
             else []
         ),
+        records_match_status=records_match_status,
+        hardware_key_verified=hardware_key_verified,
+        email=parsed_email,
+        email_verified=parsed_email_verified,
     )
 
 
@@ -425,6 +457,7 @@ def verify_login_id_token(
     client_id: str,
     expected_nonce: Optional[str] = None,
     min_strength: Optional[str] = None,
+    require_hardware_key: bool = False,
     auth_origin: Optional[str] = None,
     now_ts: Optional[int] = None,
     timeout_seconds: float = 5.0,
@@ -477,6 +510,7 @@ def verify_login_id_token(
         expected_client_id=cid,
         expected_nonce=expected_nonce,
         min_strength=min_strength,
+        require_hardware_key=require_hardware_key,
         now_ts=now_ts,
     )
 
@@ -490,6 +524,7 @@ def exchange_login_code(
     client_secret: Optional[str] = None,
     expected_nonce: Optional[str] = None,
     min_strength: Optional[str] = None,
+    require_hardware_key: bool = False,
     auth_origin: Optional[str] = None,
     timeout_seconds: float = 8.0,
     now_ts: Optional[int] = None,
@@ -568,6 +603,7 @@ def exchange_login_code(
         client_id=cid,
         expected_nonce=expected_nonce,
         min_strength=min_strength,
+        require_hardware_key=require_hardware_key,
         auth_origin=issuer,
         now_ts=now_ts,
         timeout_seconds=timeout_seconds,

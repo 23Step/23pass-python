@@ -21,8 +21,22 @@ class Pass23ASGIMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers = {k.decode("latin1"): v.decode("latin1") for k, v in scope.get("headers", [])}
+        headers: Dict[str, str] = {}
+        for raw_k, raw_v in scope.get("headers", []):
+            k = raw_k.decode("latin1").lower()
+            v = raw_v.decode("latin1")
+            if k in headers:
+                sep = "; " if k == "cookie" else ", "
+                headers[k] = f"{headers[k]}{sep}{v}"
+            else:
+                headers[k] = v
         path = str(scope.get("path", "/"))
+        raw_path_bytes = scope.get("raw_path")
+        raw_path_str: Optional[str] = (
+            raw_path_bytes.decode("latin1")
+            if isinstance(raw_path_bytes, (bytes, bytearray)) and raw_path_bytes
+            else None
+        )
         canonical = canonicalize_pathname(path)
         query_string = (scope.get("query_string") or b"").decode("latin1")
         raw_scheme = str(scope.get("scheme", "wss" if scope_type == "websocket" else "https")).lower()
@@ -79,6 +93,7 @@ class Pass23ASGIMiddleware:
             headers=headers,
             body_bytes=body,
             peer_ip=peer_ip,
+            raw_path=raw_path_str,
         )
 
         if response is not None:
