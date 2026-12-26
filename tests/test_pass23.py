@@ -6,6 +6,7 @@ import unittest
 import urllib.error
 import urllib.parse
 from io import BytesIO
+from typing import Any
 
 from pass23 import (
     Pass23ASGIMiddleware,
