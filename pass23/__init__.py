@@ -1,4 +1,4 @@
-"""Official 23Pass Python SDK (Route Guard Middleware, Action Widget Verifier, 23Pass Login & 23Pass Identity)."""
+"""Official 23Pass Python SDK (Site Guard: Route Guard Middleware & Action Guard Verifier, 23Pass Login & 23Pass Identity)."""
 
 from .client import (
     DEFAULT_AUTH_ORIGIN,

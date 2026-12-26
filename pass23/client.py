@@ -778,7 +778,7 @@ def verify_token(
     timeout_seconds: float = 3.0,
     opener: Optional[Callable[..., Any]] = None,
 ) -> Pass23VerifyResult:
-    """Action Widget verifier: validates and consumes a one-time 23pass_token via POST /api/v1/verify."""
+    """Action Guard verifier: validates and consumes a one-time 23pass_token via POST /api/v1/verify."""
     clean_token = (token or "").strip()
     if not clean_token:
         return Pass23VerifyResult(valid=False, code="missing_token", error="Missing 23pass_token")

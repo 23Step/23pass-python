@@ -1,6 +1,6 @@
 # pass23 — Official 23Pass™ Python SDK
 
-Zero-dependency **23Pass Identity** Verification Sessions & Webhooks client, **Route Guard** middleware (ASGI & WSGI), **Action Widget** verifier, and **23Pass™ Login** (`"Continue with 23Pass™"` OIDC + PKCE) client for **[23Pass™](https://23pass.com.au)** — verified Australian human identity and drop-in 3FA/4FA with zero DNS changes.
+Zero-dependency **23Pass Identity** Verification Sessions & Webhooks client, **Site Guard** (**Route Guard** ASGI & WSGI middleware + **Action Guard** verifier), and **23Pass™ Login** (`"Continue with 23Pass™"` OIDC + PKCE) client for **[23Pass™](https://23pass.com.au)** — verified Australian human identity and drop-in 3FA/4FA with zero DNS changes.
 
 Uses only the Python standard library (`urllib`, `hmac`, `hashlib`, `ipaddress`) so it drops cleanly into **FastAPI**, **Starlette**, **Quart**, **Litestar**, **Flask**, and **Django**.
 
@@ -60,7 +60,7 @@ app.wsgi_app = Pass23WSGIMiddleware(
 )
 ```
 
-### Action Widget: Verify a Form / API Token
+### Action Guard: Verify a Form / API Token
 
 ```python
 import os
