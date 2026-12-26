@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.5.0 — 2026-12-26
+
+- Added **23Pass Identity** `expected_pairwise_sub` subject lock, `expected_email`, `on_behalf_of` (Connected Customer Orgs), and `options.allow_returning_passkey` support.
+- Added privacy-preserving batched route/action metrics reporting (`POST /api/v1/sdk/metrics`) and defaulted fail-open during Monitor Mode onboarding until Enforce.
+- Added opt-in **Hardened ID + Face Only** mode (`allow_id_only_hardened`) and aligned Site Guard (Route Guard & Action Guard) terminology and `/admin/*` URLs.
+- Fixed `missing_callback_state` on mobile handoffs and strict cross-site POST browsers, and applied white-box security audit remediations (MED-07 JSON callback origin check, MED-08 uncollapsed matrix/encoded-dot route matching, MED-09 auto-mode fail-closed geo error handling).
+- Synchronized `pass23.identity` User-Agent header dynamically with `SDK_VERSION`.
+
 ## 2.4.0 — 2026-12-21
 
 - Added `require_hardware_key` enforcement to 23Pass Login helpers (`build_login_url`, `create_login_request`, `verify_login_id_token`, `exchange_login_code`) plus `hardware_key_verified`, `email`, `email_verified`, and `records_match_status` (Confirmation of Payee) claims.

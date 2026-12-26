@@ -3,11 +3,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html as _html
 import ipaddress
 import json
 import posixpath
 import random
 import re
+import secrets
 import threading
 import time
 import urllib.error
@@ -15,14 +17,18 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, Union
 
 DEFAULT_AUTH_ORIGIN = "https://auth.23pass.com"
 SDK_NAME = "pass23-python"
-SDK_VERSION = "2.4.0"
+SDK_VERSION = "2.5.0"
 SESSION_COOKIE_NAME = "__Host-23pass_session"
 DEV_SESSION_COOKIE_NAME = "23pass_session"
+CALLBACK_STATE_COOKIE_NAME = "__Host-23pass_cb_state"
+DEV_CALLBACK_STATE_COOKIE_NAME = "23pass_cb_state"
+CALLBACK_STATE_TTL_SECONDS = 1800
 CALLBACK_PATH = "/__23pass/callback"
+_COMPACT_JWT_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 DEFAULT_ACTION_SESSION_TTL_SECONDS = 900  # 15-minute step-up window when session_ttl_days = 0
 MIN_ACTION_SESSION_TTL_SECONDS = 60
 MAX_ACTION_SESSION_TTL_SECONDS = 3600
@@ -30,7 +36,7 @@ _PROBE_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _PROBE_SIG_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 _PROBE_MAX_CLOCK_SKEW_SECONDS = 300
 _INTERACTIVE_SESSION_LANES = frozenset(
-    {"default_id_sms", "default_id_bank", "lite_sms", "lite_bank", "strong_id_sms_bank"}
+    {"default_id_sms", "default_id_bank", "default_id_hardened", "lite_sms", "lite_bank", "strong_id_sms_bank"}
 )
 _BREAK_GLASS_SESSION_LANES = frozenset({"break_glass_id", "break_glass_unverified"})
 _LITE_SESSION_LANES = frozenset({"lite_sms", "lite_bank"})
@@ -335,6 +341,7 @@ def _resolve_trusted_client_ip(
     lower_headers: Dict[str, str],
     peer_ip: Optional[str],
     trusted_geo_provider: str,
+    trust_forwarded_without_peer_ip: bool = False,
 ) -> Optional[Tuple[str, str, bool]]:
     provider = (trusted_geo_provider or "auto").strip().lower()
     parsed_peer = _normalize_ip_to_geo_prefix(peer_ip)
@@ -378,7 +385,9 @@ def _resolve_trusted_client_ip(
             return real_ip
         return parsed_peer
 
-    # Parity with @23pass/node: never fall back to spoofable CF-Connecting-IP when trusted_geo_provider is unpinned.
+    # Fail closed on unpinned origins when no socket peer_ip is available unless explicitly opted in.
+    if not trust_forwarded_without_peer_ip:
+        return None
     return (
         _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
         or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
@@ -449,6 +458,27 @@ def _normalize_hostname(raw: str) -> str:
 
 def _is_safe_host_header(host: str) -> bool:
     return 0 < len(host) <= 255 and not _UNSAFE_HOST_RE.search(host)
+
+
+def _normalize_origin_header(raw_origin: str) -> Optional[str]:
+    trimmed = (raw_origin or "").strip()
+    if not trimmed or trimmed.lower() == "null" or any(ord(c) < 32 or ord(c) == 127 for c in trimmed):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(trimmed)
+    except Exception:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if not parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return None
+    norm_host = _normalize_hostname(parsed.netloc)
+    if not norm_host:
+        return None
+    return f"{scheme}://{norm_host}"
 
 
 def _is_local_hostname(host: str) -> bool:
@@ -563,6 +593,173 @@ def _is_ip_in_allowlist(client_ip: Optional[str], allowlist: List[str]) -> bool:
     return _is_ip_in_compiled_allowlist(client_ip, _compile_ip_allowlist(allowlist))
 
 
+def _parse_cookie_header(raw_cookie_header: str) -> Dict[str, str]:
+    cookies: Dict[str, str] = {}
+    for part in (raw_cookie_header or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            cookies[k.strip()] = v.strip()
+    return cookies
+
+
+def _sign_callback_state_cookie(
+    secret: Union[str, bytes],
+    expected_host: str,
+    now_sec: Optional[int] = None,
+) -> str:
+    now = int(time.time()) if now_sec is None else int(now_sec)
+    secret_bytes = secret if isinstance(secret, bytes) else secret.encode("utf-8")
+    nonce = base64.urlsafe_b64encode(secrets.token_bytes(16)).rstrip(b"=").decode("ascii")
+    exp = now + CALLBACK_STATE_TTL_SECONDS
+    payload = f"v1.{nonce}.{exp}"
+    sig_raw = hmac.new(
+        secret_bytes,
+        f"cb_state:{_normalize_hostname(expected_host)}:{payload}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    sig = base64.urlsafe_b64encode(sig_raw).rstrip(b"=").decode("ascii")
+    return f"{payload}.{sig}"
+
+
+def _verify_callback_state_cookie(
+    raw_value: str,
+    secret: Union[str, bytes],
+    expected_host: str,
+    now_sec: Optional[int] = None,
+) -> bool:
+    now = int(time.time()) if now_sec is None else int(now_sec)
+    secret_bytes = secret if isinstance(secret, bytes) else secret.encode("utf-8")
+    parts = (raw_value or "").strip().split(".")
+    if len(parts) != 4 or parts[0] != "v1":
+        return False
+    _, nonce, exp_str, sig_b64 = parts
+    if not nonce or not exp_str.isdigit() or not sig_b64:
+        return False
+    exp = int(exp_str)
+    if exp < now or exp > now + CALLBACK_STATE_TTL_SECONDS + 60:
+        return False
+    expected_sig_raw = hmac.new(
+        secret_bytes,
+        f"cb_state:{_normalize_hostname(expected_host)}:v1.{nonce}.{exp_str}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    expected_sig = base64.urlsafe_b64encode(expected_sig_raw).rstrip(b"=").decode("ascii")
+    return hmac.compare_digest(expected_sig, sig_b64)
+
+
+def _is_compact_jwt_syntax(token: str) -> bool:
+    return bool(token) and len(token) <= 16_384 and bool(_COMPACT_JWT_RE.match(token))
+
+
+def _peek_unverified_jwt_lane(token: str) -> Optional[str]:
+    parts = (token or "").split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
+        parsed = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        lane = parsed.get("kyc_lane") if isinstance(parsed, dict) else None
+        return lane if isinstance(lane, str) else None
+    except Exception:
+        return None
+
+
+def _is_html_browser_callback_nav(lower_headers: Dict[str, str]) -> bool:
+    accept_hdr = lower_headers.get("accept", "").lower()
+    if "text/html" not in accept_hdr:
+        return False
+    sec_fetch_dest = lower_headers.get("sec-fetch-dest", "").strip().lower()
+    return sec_fetch_dest in ("", "document")
+
+
+def _build_same_origin_callback_retry_response(
+    token: str,
+    next_path: str,
+) -> Tuple[int, List[Tuple[str, str]], bytes]:
+    nonce = base64.urlsafe_b64encode(secrets.token_bytes(16)).rstrip(b"=").decode("ascii")
+    esc_token = _html.escape(token, quote=True)
+    esc_next = _html.escape(next_path, quote=True)
+    body = (
+        '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>Completing verification…</title>"
+        '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f8fafc;color:#0f172a;padding:24px}main{max-width:380px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:24px;text-align:center;box-shadow:0 4px 16px rgba(15,23,42,.06)}p{margin:0 0 16px;font-size:14px;color:#475569}button{appearance:none;border:0;border-radius:10px;background:#f38020;color:#fff;font-weight:600;font-size:14px;padding:11px 18px;cursor:pointer}</style>'
+        "</head><body><main><p>Completing your 23Pass verification…</p>"
+        f'<form id="p23cb" method="POST" action="{CALLBACK_PATH}">'
+        f'<input type="hidden" name="pass_token" value="{esc_token}">'
+        f'<input type="hidden" name="next" value="{esc_next}">'
+        '<input type="hidden" name="cb_retry" value="1">'
+        '<button type="submit">Continue</button></form></main>'
+        f'<script nonce="{nonce}">document.getElementById(\'p23cb\').submit();</script></body></html>'
+    )
+    headers: List[Tuple[str, str]] = [
+        ("content-type", "text/html; charset=utf-8"),
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-frame-options", "DENY"),
+        (
+            "content-security-policy",
+            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    ]
+    return 200, headers, body.encode("utf-8")
+
+
+def _build_callback_state_error_response(
+    *,
+    code: str,
+    error: str,
+    next_path: str,
+    expected_host: str,
+    is_html_browser: bool,
+    extra_headers: Optional[List[Tuple[str, str]]] = None,
+) -> Tuple[int, List[Tuple[str, str]], bytes]:
+    extra = list(extra_headers or [])
+    if not is_html_browser:
+        return (
+            403,
+            [("content-type", "application/json"), ("cache-control", "no-store"), *extra],
+            json.dumps({"error": error, "code": code}).encode("utf-8"),
+        )
+    safe_host = _html.escape(expected_host, quote=True)
+    safe_next = _html.escape(next_path, quote=True)
+    body = (
+        '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>Continue to {safe_host}</title>"
+        '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f8fafc;color:#0f172a;padding:24px}main{max-width:420px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:28px 24px;text-align:center;box-shadow:0 4px 16px rgba(15,23,42,.06)}h1{margin:0 0 10px;font-size:19px;line-height:1.3}p{margin:0 0 20px;font-size:14px;line-height:1.5;color:#475569}a{display:inline-block;text-decoration:none;border-radius:10px;background:#f38020;color:#fff;font-weight:600;font-size:14px;padding:11px 20px}</style>'
+        f"</head><body><main><h1>Continue from {safe_host}</h1>"
+        f"<p>This browser did not have an active verification session for <strong>{safe_host}</strong> (for example, if you verified on another device or your session timed out). Tap below to continue.</p>"
+        f'<a href="{safe_next}">Continue to {safe_host}</a></main></body></html>'
+    )
+    headers: List[Tuple[str, str]] = [
+        ("content-type", "text/html; charset=utf-8"),
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-frame-options", "DENY"),
+        (
+            "content-security-policy",
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+        *extra,
+    ]
+    return 403, headers, body.encode("utf-8")
+
+
+def _peek_unverified_jwt_lane(token: str) -> Optional[str]:
+    parts = (token or "").split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        pad = "=" * ((4 - len(parts[1]) % 4) % 4)
+        decoded = base64.urlsafe_b64decode((parts[1] + pad).encode("ascii"))
+        parsed = json.loads(decoded.decode("utf-8"))
+        lane = parsed.get("kyc_lane") if isinstance(parsed, dict) else None
+        return lane if isinstance(lane, str) else None
+    except Exception:
+        return None
+
+
 @dataclass
 class Pass23Config:
     site_key: str
@@ -578,12 +775,18 @@ class Pass23Config:
     fallback_policy: Optional[Dict[str, Any]] = None
     allow_insecure_local_cookie: bool = False
     trust_forwarded_host: bool = False
+    trust_forwarded_headers_without_peer_ip: bool = False
+    require_callback_state: bool = True
     trusted_geo_provider: str = "auto"
     geo_lookup: bool = True
     fail_closed_on_geo_lookup_error: bool = False
     geo_lookup_timeout_seconds: float = 0.8
     geo_cache_ttl_seconds: int = 900
     geo_cache_max_entries: int = 4096
+    report_metrics: bool = True
+    metrics_flush_interval_seconds: float = 15.0
+    metrics_flush_threshold: int = 25
+    metrics_timeout_seconds: float = 2.5
 
 
 @dataclass
@@ -606,6 +809,7 @@ class Pass23VerifyResult:
     token_use: Optional[str] = None
     jti: Optional[str] = None
     expires_at: Optional[str] = None
+    fail_open: Optional[bool] = None
 
 
 @dataclass
@@ -624,23 +828,27 @@ class Pass23RequestContext:
     clear_cookies: List[Tuple[str, str]] = field(default_factory=list)
 
 
-_RAW_SUSPICIOUS_PATH_RE = re.compile(r"\.\.|\\|%25|%2e|%2f|%5c|%00|\x00|;", re.IGNORECASE)
+_RAW_SUSPICIOUS_PATH_RE = re.compile(r"\.\.|\\|%25|%2e|%2f|%5c|%3b|%00|\x00|;", re.IGNORECASE)
 
 
 def has_suspicious_raw_path_syntax(raw_path: str) -> bool:
     return bool(_RAW_SUSPICIOUS_PATH_RE.search(raw_path or ""))
 
 
-def canonicalize_pathname(raw_path: str) -> str:
-    decoded = raw_path or "/"
-    for _ in range(2):
+def _decode_pathname_rounds(raw_path: str) -> str:
+    decoded = (raw_path or "/").replace("\x00", "")
+    for _ in range(3):
         if "%" not in decoded:
             break
-        nxt = urllib.parse.unquote(decoded)
+        nxt = urllib.parse.unquote(decoded).replace("\x00", "")
         if nxt == decoded:
             break
         decoded = nxt
-    decoded = decoded.replace("\\", "/")
+    return decoded.replace("\x00", "")
+
+
+def canonicalize_pathname(raw_path: str) -> str:
+    decoded = _decode_pathname_rounds(raw_path).replace("\\", "/")
     # Strip matrix parameters (`;...`) per segment before normalizing
     cleaned_segments = []
     for seg in decoded.split("/"):
@@ -651,6 +859,155 @@ def canonicalize_pathname(raw_path: str) -> str:
     # Collapse POSIX leading `//` (posixpath.normpath("//admin") returns "//admin")
     norm = "/" + norm.lstrip("/")
     return norm
+
+
+def normalize_uncollapsed_pathname(raw_path: str) -> str:
+    """Normalizes a raw pathname WITHOUT stripping `;...` matrix parameters or popping `..` segments.
+
+    Used alongside `canonicalize_pathname` for `protect_listed` route matching to defeat
+    proxy/origin canonicalization discrepancies (`/admin/..;x/users`, `/api/users/%2e%2e/profile`).
+    NEVER pass this value to `bypass_paths`.
+    """
+    cleaned = (raw_path or "/").replace("\x00", "").replace("\\", "/")
+    collapsed = re.sub(r"/{2,}", "/", cleaned)
+    if not collapsed.startswith("/"):
+        collapsed = "/" + collapsed
+    if len(collapsed) > 1 and collapsed.endswith("/"):
+        collapsed = collapsed[:-1]
+    return collapsed
+
+
+def _build_protected_route_match_paths(
+    raw_path: str,
+    canonical_path: Optional[str] = None,
+    extra_raw_path: Optional[str] = None,
+) -> List[str]:
+    paths: List[str] = []
+
+    def _push(cand: str) -> None:
+        if cand and cand not in paths:
+            paths.append(cand)
+
+    _push(canonical_path if canonical_path is not None else canonicalize_pathname(raw_path))
+    raw_sources = [raw_path]
+    if extra_raw_path is not None and extra_raw_path != raw_path:
+        _push(canonicalize_pathname(extra_raw_path))
+        raw_sources.append(extra_raw_path)
+
+    for src in raw_sources:
+        _push(normalize_uncollapsed_pathname(src))
+        if has_suspicious_raw_path_syntax(src):
+            decoded = _decode_pathname_rounds(src)
+            _push(normalize_uncollapsed_pathname(decoded))
+            no_matrix_segs = [
+                (seg[: seg.find(";")] if ";" in seg else seg)
+                for seg in decoded.replace("\\", "/").split("/")
+            ]
+            no_matrix_segs = [s for s in no_matrix_segs if s]
+            _push("/" + "/".join(no_matrix_segs))
+    return paths
+
+
+_UNAUTH_ACTION_RANK: Dict[str, int] = {
+    "auto": 0,
+    "redirect": 1,
+    "json_401": 2,
+    "block_403": 3,
+}
+
+
+def _merge_protected_route_rules(
+    matched_rules: List[Dict[str, Any]],
+    policy: Dict[str, Any],
+) -> Dict[str, Any]:
+    first = dict(matched_rules[0])
+    if len(matched_rules) <= 1:
+        return first
+
+    policy_gate = "all_traffic" if policy.get("gate_policy") == "all_traffic" else "foreign_only"
+    policy_strength = _normalize_strength(policy.get("min_identity_strength"), "standard")
+    policy_hwk = bool(policy.get("require_hardware_key", False))
+    raw_policy_age = policy.get("min_age")
+    policy_min_age = (
+        int(raw_policy_age)
+        if isinstance(raw_policy_age, int) and not isinstance(raw_policy_age, bool) and 1 <= raw_policy_age <= 120
+        else None
+    )
+
+    merged_gate = "foreign_only"
+    merged_strength = "lite"
+    merged_strength_rank = 0
+    merged_hwk = False
+    merged_scopes: List[str] = []
+    max_min_age: Optional[int] = None
+    all_explicit_null_age = True
+    merged_action = "auto"
+    merged_action_rank = 0
+
+    for rule in matched_rules:
+        eff_gate = rule.get("gate_policy") or policy_gate
+        if eff_gate == "all_traffic":
+            merged_gate = "all_traffic"
+
+        eff_strength = _normalize_strength(
+            rule.get("min_identity_strength") or policy_strength,
+            policy_strength,
+        )
+        s_rank = _KYC_STRENGTH_RANK.get(eff_strength, 0)
+        if s_rank > merged_strength_rank:
+            merged_strength_rank = s_rank
+            merged_strength = eff_strength
+
+        eff_hwk = (
+            bool(rule.get("require_hardware_key"))
+            if rule.get("require_hardware_key") is not None
+            else policy_hwk
+        )
+        if eff_hwk:
+            merged_hwk = True
+
+        raw_scopes = rule.get("required_scopes")
+        if isinstance(raw_scopes, list):
+            for sc in raw_scopes:
+                if isinstance(sc, str) and sc.strip() and sc.strip() not in merged_scopes:
+                    merged_scopes.append(sc.strip())
+
+        if "min_age" in rule:
+            r_age = rule["min_age"]
+            if r_age is None:
+                pass
+            elif isinstance(r_age, int) and not isinstance(r_age, bool) and 1 <= r_age <= 120:
+                all_explicit_null_age = False
+                if max_min_age is None or r_age > max_min_age:
+                    max_min_age = r_age
+            else:
+                all_explicit_null_age = False
+        else:
+            all_explicit_null_age = False
+            if policy_min_age is not None and (max_min_age is None or policy_min_age > max_min_age):
+                max_min_age = policy_min_age
+
+        r_act = str(rule.get("unauth_action") or "auto")
+        r_act_rank = _UNAUTH_ACTION_RANK.get(r_act, 0)
+        if r_act_rank > merged_action_rank:
+            merged_action_rank = r_act_rank
+            merged_action = r_act
+
+    first["gate_policy"] = merged_gate
+    first["min_identity_strength"] = merged_strength
+    first["require_hardware_key"] = merged_hwk
+    if merged_scopes:
+        first["required_scopes"] = merged_scopes
+    else:
+        first.pop("required_scopes", None)
+    if max_min_age is not None:
+        first["min_age"] = max_min_age
+    elif all_explicit_null_age:
+        first["min_age"] = None
+    else:
+        first.pop("min_age", None)
+    first["unauth_action"] = merged_action
+    return first
 
 
 def _tokenize_glob(pattern: str) -> List[Tuple[str, str]]:
@@ -767,6 +1124,25 @@ def _match_pattern(path: str, pattern: str, *, case_insensitive: bool = True) ->
     return cand_path == exact
 
 
+_MAX_CACHED_VERIFY_FAIL_OPEN_KEYS = 32
+_VERIFY_FAIL_OPEN_LOCK = threading.Lock()
+_LAST_VERIFY_FAIL_OPEN: "OrderedDict[str, bool]" = OrderedDict()
+
+
+def _remember_verify_fail_open(cache_key: str, value: bool) -> None:
+    with _VERIFY_FAIL_OPEN_LOCK:
+        if cache_key in _LAST_VERIFY_FAIL_OPEN:
+            _LAST_VERIFY_FAIL_OPEN.move_to_end(cache_key)
+        _LAST_VERIFY_FAIL_OPEN[cache_key] = value
+        while len(_LAST_VERIFY_FAIL_OPEN) > _MAX_CACHED_VERIFY_FAIL_OPEN_KEYS:
+            _LAST_VERIFY_FAIL_OPEN.popitem(last=False)
+
+
+def _get_cached_verify_fail_open(cache_key: str) -> bool:
+    with _VERIFY_FAIL_OPEN_LOCK:
+        return bool(_LAST_VERIFY_FAIL_OPEN.get(cache_key, False))
+
+
 def verify_token(
     token: str,
     secret_key: str,
@@ -775,18 +1151,27 @@ def verify_token(
     expected_hostname: Optional[str] = None,
     required_strength: Optional[str] = None,
     require_hardware_key: bool = False,
+    fail_open: Optional[bool] = None,
     timeout_seconds: float = 3.0,
     opener: Optional[Callable[..., Any]] = None,
 ) -> Pass23VerifyResult:
     """Action Guard verifier: validates and consumes a one-time 23pass_token via POST /api/v1/verify."""
+    clean_secret = (secret_key or "").strip()
+    if not clean_secret:
+        return Pass23VerifyResult(
+            valid=False, code="missing_secret_key", error="Missing 23Pass secret key"
+        )
     clean_token = (token or "").strip()
-    if not clean_token:
-        return Pass23VerifyResult(valid=False, code="missing_token", error="Missing 23pass_token")
 
     try:
         safe_origin = _validate_outbound_origin(auth_origin)
     except ValueError as exc:
         return Pass23VerifyResult(valid=False, code="invalid_origin", error=str(exc))
+
+    cache_key = f"{safe_origin}:{clean_secret}"
+    effective_fail_open = (
+        bool(fail_open) if fail_open is not None else _get_cached_verify_fail_open(cache_key)
+    )
 
     payload: Dict[str, Any] = {"token": clean_token}
     if ip:
@@ -804,7 +1189,7 @@ def verify_token(
         data=json.dumps(payload).encode("utf-8"),
         method="POST",
         headers={
-            "Authorization": f"Bearer {secret_key}",
+            "Authorization": f"Bearer {clean_secret}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         },
@@ -812,19 +1197,62 @@ def verify_token(
     do_open = opener or _SAFE_URL_OPENER.open
     try:
         with do_open(req, timeout=timeout_seconds) as resp:
+            status_code = getattr(resp, "status", 200)
+            if isinstance(status_code, int) and status_code >= 500:
+                if effective_fail_open:
+                    return Pass23VerifyResult(
+                        valid=True,
+                        code="fail_open_upstream_error",
+                        kyc_verified=False,
+                        fail_open=True,
+                        error=f"23Pass verify returned HTTP {status_code} (fail-open active)",
+                    )
+                return Pass23VerifyResult(
+                    valid=False,
+                    code="http_error",
+                    error=f"23Pass verify returned HTTP {status_code}",
+                )
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
-            data = json.loads(exc.read().decode("utf-8"))
-        except Exception:
+            if exc.code >= 500 and effective_fail_open:
+                return Pass23VerifyResult(
+                    valid=True,
+                    code="fail_open_upstream_error",
+                    kyc_verified=False,
+                    fail_open=True,
+                    error=f"23Pass verify returned HTTP {exc.code} (fail-open active)",
+                )
+            try:
+                data = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                return Pass23VerifyResult(
+                    valid=False, code="http_error", error=f"23Pass verify returned HTTP {exc.code}"
+                )
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if effective_fail_open:
             return Pass23VerifyResult(
-                valid=False, code="http_error", error=f"23Pass verify returned HTTP {exc.code}"
+                valid=True,
+                code="fail_open_network_error",
+                kyc_verified=False,
+                fail_open=True,
+                error=str(exc),
             )
+        return Pass23VerifyResult(valid=False, code="network_error", error=str(exc))
     except Exception as exc:
         return Pass23VerifyResult(valid=False, code="network_error", error=str(exc))
 
     if not isinstance(data, dict):
         return Pass23VerifyResult(valid=False, code="invalid_response", error="Invalid verify response")
+
+    resp_fail_open = data.get("fail_open") if isinstance(data.get("fail_open"), bool) else None
+    if resp_fail_open is not None:
+        _remember_verify_fail_open(cache_key, resp_fail_open)
 
     raw_scopes = data.get("scopes")
     clean_scopes = (
@@ -867,6 +1295,7 @@ def verify_token(
         token_use=data.get("token_use"),
         jti=data.get("jti"),
         expires_at=data.get("expires_at"),
+        fail_open=resp_fail_open,
     )
 
 
@@ -899,6 +1328,17 @@ class Pass23Guard:
         self._fetched_at: float = time.time() if (config.local_only and config.fallback_policy) else 0.0
         self._sync_failures: int = 0
         self._next_sync_retry_at: float = 0.0
+        self._report_metrics_enabled: bool = (
+            bool(config.report_metrics)
+            and not bool(config.local_only)
+            and bool(str(config.secret_key or "").strip())
+        )
+        self._metrics_lock = threading.Lock()
+        self._metrics_routes: Dict[str, Dict[str, Any]] = {}
+        self._metrics_geos: Dict[str, Dict[str, Any]] = {}
+        self._metrics_pending_events: int = 0
+        self._metrics_last_flush_at: float = time.monotonic()
+        self._metrics_flushing: bool = False
 
     def _set_policy_unlocked(self, policy: Optional[Dict[str, Any]]) -> None:
         self._policy = policy
@@ -1271,6 +1711,253 @@ class Pass23Guard:
             json.dumps(payload).encode("utf-8"),
         )
 
+    def flush_metrics(self) -> None:
+        """Flushes any buffered Route Guard route/geo metrics to `POST /api/v1/metrics` (fail-silent)."""
+        if not self._report_metrics_enabled:
+            return
+        with self._metrics_lock:
+            if self._metrics_flushing or (not self._metrics_routes and not self._metrics_geos):
+                return
+            self._metrics_flushing = True
+            routes_batch = list(self._metrics_routes.values())
+            geos_batch = list(self._metrics_geos.values())
+            self._metrics_routes.clear()
+            self._metrics_geos.clear()
+            self._metrics_pending_events = 0
+            self._metrics_last_flush_at = time.monotonic()
+
+        try:
+            with self._lock:
+                policy_origin = (
+                    str(self._policy.get("auth_origin") or "").strip()
+                    if isinstance(self._policy, dict)
+                    else ""
+                )
+            target_origin = self.auth_origin
+            if policy_origin:
+                try:
+                    target_origin = _validate_outbound_origin(policy_origin)
+                except ValueError:
+                    target_origin = self.auth_origin
+            payload = json.dumps(
+                {
+                    "source": "python-sdk",
+                    "routes": routes_batch,
+                    "geos": geos_batch,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{target_origin}/api/v1/metrics",
+                data=payload,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {self.config.secret_key}",
+                    "Content-Type": "application/json",
+                    "X-23Pass-SDK": f"{SDK_NAME}/{SDK_VERSION}",
+                    "User-Agent": f"{SDK_NAME}/{SDK_VERSION}",
+                },
+            )
+            timeout = max(0.25, float(self.config.metrics_timeout_seconds))
+            if self._opener is not None:
+                resp = self._opener(req, timeout=timeout)
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            else:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    resp.read(256)
+        except Exception:
+            # Strictly fail-silent: telemetry transport failures must never affect application traffic.
+            pass
+        finally:
+            with self._metrics_lock:
+                self._metrics_flushing = False
+
+    def _record_evaluation_metric(
+        self,
+        ctx: Optional[Pass23RequestContext],
+        resp: Optional[Tuple[int, List[Tuple[str, str]], bytes]],
+        meta: Dict[str, Any],
+        duration_ms: int,
+    ) -> None:
+        if not self._report_metrics_enabled or meta.get("skip"):
+            return
+
+        visitors = 0
+        blocks_total = 0
+        blocks_redirect = 0
+        blocks_api = 0
+        monitor_would_block = 0
+        verified_passes = 0
+        domestic_fastpath = 0
+        bypass_passes = 0
+        callback_redeemed = 0
+        fail_open_passes = 0
+        edge_errors = 0
+        reason: Optional[str] = None
+
+        if meta.get("is_callback") and resp is not None:
+            status_code = int(resp[0])
+            if 200 <= status_code < 400:
+                callback_redeemed = 1
+            else:
+                blocks_total = 1
+                blocks_api = 1
+                visitors = 1
+                reason = "callback_rejected"
+        elif ctx is not None:
+            dec = ctx.decision
+            if dec == "unmatched_passthrough":
+                return
+            elif dec in ("bypass_path", "ip_allowlist", "verified_bot"):
+                bypass_passes = 1
+            elif dec in ("verified_cookie", "verified_token", "break_glass_id", "break_glass_unverified"):
+                verified_passes = 1
+                visitors = 1
+            elif dec == "domestic_fastpath":
+                domestic_fastpath = 1
+                visitors = 1
+            elif dec == "monitor_would_gate":
+                monitor_would_block = 1
+                visitors = 1
+                reason = meta.get("reason")
+            elif dec == "fail_open":
+                fail_open_passes = 1
+                visitors = 1
+        elif resp is not None:
+            status_code = int(resp[0])
+            if status_code >= 500:
+                edge_errors = 1
+            elif status_code == 302:
+                blocks_total = 1
+                blocks_redirect = 1
+                visitors = 1
+                reason = meta.get("reason")
+            else:
+                blocks_total = 1
+                blocks_api = 1
+                visitors = 1
+                reason = meta.get("reason")
+        else:
+            return
+
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        bucket_hour = f"{now_iso[:13]}:00:00.000Z"
+        clean_duration = min(600_000, max(0, int(duration_ms)))
+        raw_pattern = str(meta.get("route_pattern") or "/*")
+        route_pattern = re.sub(r"[\r\n\x00-\x1f\x7f]", "", raw_pattern).split("?", 1)[0].split("#", 1)[0].strip()[:120] or "/*"
+        raw_country = str(meta.get("country") or "XX").strip().upper()
+        country = raw_country if re.fullmatch(r"[A-Z]{2}", raw_country) else "XX"
+
+        r_foreign = 1 if reason == "foreign" else 0
+        r_au_vpn = 1 if reason == "au_vpn" else 0
+        r_all_traffic = 1 if reason == "all_traffic" else 0
+        r_strength = 1 if reason == "insufficient_strength" else 0
+        r_callback = 1 if reason == "callback_rejected" else 0
+        r_asn_unavail = 1 if reason == "asn_unavailable" else 0
+        au_vpn_blocks = r_au_vpn if blocks_total > 0 else 0
+
+        should_flush = False
+        with self._metrics_lock:
+            route_key = f"{bucket_hour}\0{route_pattern}"
+            if route_key not in self._metrics_routes and len(self._metrics_routes) >= 48:
+                route_pattern = "/*"
+                route_key = f"{bucket_hour}\0{route_pattern}"
+            existing_r = self._metrics_routes.get(route_key)
+            if existing_r is not None:
+                existing_r["total_requests"] += 1
+                existing_r["visitors_count"] += visitors
+                existing_r["blocks_total"] += blocks_total
+                existing_r["blocks_redirect"] += blocks_redirect
+                existing_r["blocks_api"] += blocks_api
+                existing_r["monitor_would_block"] += monitor_would_block
+                existing_r["verified_passes"] += verified_passes
+                existing_r["domestic_fastpath"] += domestic_fastpath
+                existing_r["bypass_passes"] += bypass_passes
+                existing_r["callback_redeemed"] += callback_redeemed
+                existing_r["fail_open_passes"] += fail_open_passes
+                existing_r["edge_errors"] += edge_errors
+                existing_r["reason_foreign"] += r_foreign
+                existing_r["reason_au_vpn"] += r_au_vpn
+                existing_r["reason_all_traffic"] += r_all_traffic
+                existing_r["reason_insufficient_strength"] += r_strength
+                existing_r["reason_callback_rejected"] += r_callback
+                existing_r["reason_asn_unavailable"] += r_asn_unavail
+                existing_r["duration_ms_sum"] += clean_duration
+                if clean_duration > existing_r["duration_ms_max"]:
+                    existing_r["duration_ms_max"] = clean_duration
+                existing_r["duration_ms_count"] += 1
+                existing_r["last_seen_at"] = now_iso
+            elif len(self._metrics_routes) < 48 or route_pattern == "/*":
+                self._metrics_routes[route_key] = {
+                    "bucket_hour": bucket_hour,
+                    "route_pattern": route_pattern,
+                    "total_requests": 1,
+                    "visitors_count": visitors,
+                    "blocks_total": blocks_total,
+                    "blocks_redirect": blocks_redirect,
+                    "blocks_api": blocks_api,
+                    "monitor_would_block": monitor_would_block,
+                    "verified_passes": verified_passes,
+                    "domestic_fastpath": domestic_fastpath,
+                    "bypass_passes": bypass_passes,
+                    "callback_redeemed": callback_redeemed,
+                    "fail_open_passes": fail_open_passes,
+                    "edge_errors": edge_errors,
+                    "reason_foreign": r_foreign,
+                    "reason_au_vpn": r_au_vpn,
+                    "reason_all_traffic": r_all_traffic,
+                    "reason_insufficient_strength": r_strength,
+                    "reason_callback_rejected": r_callback,
+                    "reason_asn_unavailable": r_asn_unavail,
+                    "duration_ms_sum": clean_duration,
+                    "duration_ms_max": clean_duration,
+                    "duration_ms_count": 1,
+                    "last_seen_at": now_iso,
+                }
+
+            geo_key = f"{bucket_hour}\0{country}"
+            if geo_key not in self._metrics_geos and len(self._metrics_geos) >= 48:
+                country = "XX"
+                geo_key = f"{bucket_hour}\0{country}"
+            existing_g = self._metrics_geos.get(geo_key)
+            if existing_g is not None:
+                existing_g["requests_total"] += 1
+                existing_g["visitors_count"] += visitors
+                existing_g["blocks_total"] += blocks_total
+                existing_g["monitor_would_block"] += monitor_would_block
+                existing_g["verified_passes"] += verified_passes
+                existing_g["domestic_fastpath"] += domestic_fastpath
+                existing_g["au_vpn_blocks"] += au_vpn_blocks
+                existing_g["fail_open_passes"] += fail_open_passes
+            elif len(self._metrics_geos) < 48 or country == "XX":
+                self._metrics_geos[geo_key] = {
+                    "bucket_hour": bucket_hour,
+                    "country": country,
+                    "requests_total": 1,
+                    "visitors_count": visitors,
+                    "blocks_total": blocks_total,
+                    "monitor_would_block": monitor_would_block,
+                    "verified_passes": verified_passes,
+                    "domestic_fastpath": domestic_fastpath,
+                    "au_vpn_blocks": au_vpn_blocks,
+                    "fail_open_passes": fail_open_passes,
+                }
+
+            self._metrics_pending_events += 1
+            threshold = max(1, int(self.config.metrics_flush_threshold))
+            interval = max(0.0, float(self.config.metrics_flush_interval_seconds))
+            if not self._metrics_flushing and (
+                self._metrics_pending_events >= threshold
+                or (interval == 0.0)
+                or (time.monotonic() - self._metrics_last_flush_at >= interval)
+            ):
+                should_flush = True
+
+        if should_flush:
+            t = threading.Thread(target=self.flush_metrics, name="pass23-metrics-flush", daemon=True)
+            t.start()
+
     def evaluate(
         self,
         *,
@@ -1284,6 +1971,44 @@ class Pass23Guard:
         peer_ip: Optional[str] = None,
         raw_path: Optional[str] = None,
     ) -> Tuple[Optional[Pass23RequestContext], Optional[Tuple[int, List[Tuple[str, str]], bytes]]]:
+        started = time.monotonic()
+        meta: Dict[str, Any] = {
+            "route_pattern": "/*",
+            "country": "XX",
+            "reason": None,
+            "skip": False,
+            "is_callback": False,
+        }
+        ctx, resp = self._evaluate_internal(
+            method=method,
+            path=path,
+            query_string=query_string,
+            scheme=scheme,
+            host=host,
+            headers=headers,
+            body_bytes=body_bytes,
+            peer_ip=peer_ip,
+            raw_path=raw_path,
+            meta=meta,
+        )
+        duration_ms = int((time.monotonic() - started) * 1000)
+        self._record_evaluation_metric(ctx, resp, meta, duration_ms)
+        return ctx, resp
+
+    def _evaluate_internal(
+        self,
+        *,
+        method: str,
+        path: str,
+        query_string: str,
+        scheme: str,
+        host: str,
+        headers: Dict[str, str],
+        body_bytes: bytes,
+        peer_ip: Optional[str],
+        raw_path: Optional[str],
+        meta: Dict[str, Any],
+    ) -> Tuple[Optional[Pass23RequestContext], Optional[Tuple[int, List[Tuple[str, str]], bytes]]]:
         lower_headers = {k.lower(): v for k, v in headers.items()}
         policy = self.sync_policy(force=False)
         canonical = canonicalize_pathname(path)
@@ -1295,6 +2020,7 @@ class Pass23Guard:
         if method.upper() == "GET" and canonical == CALLBACK_PATH:
             probe_resp = self._handle_signed_probe(lower_headers, policy)
             if probe_resp is not None:
+                meta["skip"] = True
                 return None, probe_resp
 
         fail_open = (
@@ -1308,6 +2034,7 @@ class Pass23Guard:
             self.config.allow_insecure_local_cookie,
             provider,
         )
+        meta["country"] = country
         asn: Optional[int] = asns[0] if asns else None
 
         if not policy:
@@ -1329,19 +2056,24 @@ class Pass23Guard:
         )
 
         if policy.get("status") == "disabled":
+            meta["skip"] = True
             return Pass23RequestContext(False, "unmatched_passthrough", country, asn, "disabled"), None
 
         # Dedicated callback redemption
         if canonical == CALLBACK_PATH:
+            meta["is_callback"] = True
+            meta["route_pattern"] = CALLBACK_PATH
             qs = urllib.parse.parse_qs(query_string)
             token = (qs.get("pass_token") or [""])[0].strip()
             next_path = (qs.get("next") or ["/"])[0].strip()
+            cb_retry = ""
             if method.upper() == "POST" and body_bytes:
                 ct = lower_headers.get("content-type", "").lower()
                 if "application/x-www-form-urlencoded" in ct:
                     form = urllib.parse.parse_qs(body_bytes.decode("utf-8", errors="ignore"))
                     token = (form.get("pass_token") or [token])[0].strip()
                     next_path = (form.get("next") or [next_path])[0].strip()
+                    cb_retry = (form.get("cb_retry") or [""])[0].strip()
                 elif "application/json" in ct:
                     try:
                         jbody = json.loads(body_bytes.decode("utf-8"))
@@ -1351,7 +2083,94 @@ class Pass23Guard:
                         pass
             next_path = _sanitize_next_path(next_path)
 
-            cb_client_ip_info = _resolve_trusted_client_ip(lower_headers, peer_ip, provider)
+            accept_hdr = lower_headers.get("accept", "").lower()
+            token_mode_hdr = lower_headers.get("x-23pass-token-mode", "").strip().lower()
+            wants_token_json = token_mode_hdr in ("header", "token", "json") or (
+                "application/json" in accept_hdr and "text/html" not in accept_hdr
+            )
+            req_ct = lower_headers.get("content-type", "").lower()
+            is_html_browser_nav = (
+                not wants_token_json
+                and "application/json" not in req_ct
+                and _is_html_browser_callback_nav(lower_headers)
+            )
+
+            is_local_cb = self.config.allow_insecure_local_cookie or (
+                eff_scheme == "http"
+                and _is_local_hostname(eff_host)
+                and _is_local_hostname(expected_host)
+            )
+            cb_cookies = _parse_cookie_header(lower_headers.get("cookie", ""))
+            raw_state_cookie = cb_cookies.get(CALLBACK_STATE_COOKIE_NAME)
+            if raw_state_cookie is None and is_local_cb:
+                raw_state_cookie = cb_cookies.get(DEV_CALLBACK_STATE_COOKIE_NAME)
+            state_clear_headers: List[Tuple[str, str]] = []
+            if CALLBACK_STATE_COOKIE_NAME in cb_cookies:
+                state_clear_headers.append(
+                    (
+                        "set-cookie",
+                        f"{CALLBACK_STATE_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=None; Secure",
+                    )
+                )
+            if DEV_CALLBACK_STATE_COOKIE_NAME in cb_cookies:
+                state_clear_headers.append(
+                    (
+                        "set-cookie",
+                        f"{DEV_CALLBACK_STATE_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+                    )
+                )
+            if raw_state_cookie is not None:
+                if not _verify_callback_state_cookie(raw_state_cookie, self.cookie_secret, expected_host):
+                    return None, _build_callback_state_error_response(
+                        code="invalid_callback_state",
+                        error="Invalid or expired callback state cookie",
+                        next_path=next_path,
+                        expected_host=expected_host,
+                        is_html_browser=is_html_browser_nav,
+                        extra_headers=state_clear_headers,
+                    )
+
+            sec_fetch_site = lower_headers.get("sec-fetch-site", "").strip().lower()
+            raw_origin_hdr = lower_headers.get("origin", "").strip()
+            norm_origin = _normalize_origin_header(raw_origin_hdr)
+            canonical_cb_scheme = "http" if (is_local_cb and eff_scheme == "http") else "https"
+            expected_site_origin = f"{canonical_cb_scheme}://{_normalize_hostname(expected_host)}"
+            origin_matches = norm_origin is not None and norm_origin == expected_site_origin
+            origin_mismatch = bool(raw_origin_hdr) and not origin_matches
+            is_same_origin_json_post = (
+                method.upper() == "POST"
+                and "application/json" in req_ct
+                and not origin_mismatch
+                and (sec_fetch_site == "same-origin" or (sec_fetch_site == "" and origin_matches))
+            )
+            missing_required_state_cookie = (
+                self.config.require_callback_state
+                and not wants_token_json
+                and not is_same_origin_json_post
+                and raw_state_cookie is None
+            )
+            can_attempt_same_origin_retry = (
+                missing_required_state_cookie
+                and method.upper() == "POST"
+                and "application/x-www-form-urlencoded" in req_ct
+                and is_html_browser_nav
+                and sec_fetch_site != "same-origin"
+                and cb_retry != "1"
+                and _is_compact_jwt_syntax(token)
+            )
+            if (
+                can_attempt_same_origin_retry
+                and (_peek_unverified_jwt_lane(token) or "") not in _BREAK_GLASS_SESSION_LANES
+            ):
+                meta["skip"] = True
+                return None, _build_same_origin_callback_retry_response(token, next_path)
+
+            cb_client_ip_info = _resolve_trusted_client_ip(
+                lower_headers,
+                peer_ip,
+                provider,
+                self.config.trust_forwarded_headers_without_peer_ip,
+            )
             res = verify_token(
                 token=token,
                 secret_key=self.config.secret_key,
@@ -1369,6 +2188,14 @@ class Pass23Guard:
                     json.dumps({"error": res.error or "Invalid 23Pass token", "code": res.code}).encode("utf-8"),
                 )
             is_break_glass = res.kyc_lane in _BREAK_GLASS_SESSION_LANES
+            if missing_required_state_cookie and not is_break_glass:
+                return None, _build_callback_state_error_response(
+                    code="missing_callback_state",
+                    error="Missing required callback state cookie (restart verification from the protected site)",
+                    next_path=next_path,
+                    expected_host=expected_host,
+                    is_html_browser=is_html_browser_nav,
+                )
             if (res.kyc_lane not in _INTERACTIVE_SESSION_LANES and not is_break_glass) or res.token_use == "sdk_action":
                 return None, (
                     403,
@@ -1449,14 +2276,7 @@ class Pass23Guard:
                 and bool(str(policy.get("geo_token") or "").strip())
             )
             cb_is_pinned_cdn = provider in ("cloudflare", "vercel", "cloudfront", "gcp")
-            if (
-                cb_geo_lookup_enabled
-                and not used_dev_geo
-                and provider == "auto"
-                and cb_public_prefix is None
-                and cb_country == "AU"
-            ):
-                cb_country = "XX"
+            cb_edge_geo_confirmed = False
             if (
                 cb_geo_lookup_enabled
                 and not used_dev_geo
@@ -1474,6 +2294,7 @@ class Pass23Guard:
             ):
                 cb_edge_hit = self._lookup_edge_geo(cb_public_prefix, policy)
                 if cb_edge_hit is not None:
+                    cb_edge_geo_confirmed = True
                     e_country, e_asn, e_vpn = cb_edge_hit
                     if provider in ("edge", "auto"):
                         cb_country = e_country
@@ -1482,6 +2303,15 @@ class Pass23Guard:
                     if e_asn is not None and e_asn not in cb_asns:
                         cb_asns.append(e_asn)
                     cb_edge_is_au_vpn = cb_edge_is_au_vpn or e_vpn
+                elif provider in ("edge", "auto"):
+                    cb_country = "XX"
+            if (
+                provider == "auto"
+                and not used_dev_geo
+                and not cb_edge_geo_confirmed
+                and cb_country == "AU"
+            ):
+                cb_country = "XX"
             cb_au_vpn_asns, _ = self._get_compiled_policy_helpers(policy)
             cb_is_au_vpn = cb_country == "AU" and cb_block_au_vpns and (
                 cb_edge_is_au_vpn or any(a in cb_au_vpn_asns for a in cb_asns)
@@ -1551,22 +2381,30 @@ class Pass23Guard:
             cookie = "; ".join(cookie_parts)
             return None, (
                 303 if method.upper() == "POST" else 302,
-                [("location", next_path), ("set-cookie", cookie), ("cache-control", "no-store")],
+                [
+                    ("location", next_path),
+                    *state_clear_headers,
+                    ("set-cookie", cookie),
+                    ("cache-control", "no-store"),
+                ],
                 b"",
             )
 
-        # Selective route matching
+        # Selective route matching across canonical AND uncollapsed raw/decoded path variants (MED-08)
         matched_rule: Optional[Dict[str, Any]] = None
         if policy.get("route_strategy", "protect_listed") == "protect_listed":
+            protected_match_paths = _build_protected_route_match_paths(path, canonical, raw_path)
+            matched_rules: List[Dict[str, Any]] = []
             for rule in policy.get("protected_routes") or []:
                 methods = [m.upper() for m in (rule.get("methods") or [])]
                 if methods and method.upper() not in methods:
                     continue
-                if _match_pattern(canonical, str(rule.get("pattern", ""))):
-                    matched_rule = rule
-                    break
-            if matched_rule is None:
+                rule_pattern = str(rule.get("pattern", ""))
+                if any(_match_pattern(cand_p, rule_pattern) for cand_p in protected_match_paths):
+                    matched_rules.append(rule)
+            if not matched_rules:
                 return Pass23RequestContext(False, "unmatched_passthrough", country, asn, "public"), None
+            matched_rule = _merge_protected_route_rules(matched_rules, policy)
 
         route_label = str(matched_rule.get("pattern")) if matched_rule else "/*"
 
@@ -1576,7 +2414,12 @@ class Pass23Guard:
                     return Pass23RequestContext(False, "bypass_path", country, asn, route_label), None
 
         compiled_au_vpn_asns, compiled_ip_allowlist = self._get_compiled_policy_helpers(policy)
-        client_ip_info = _resolve_trusted_client_ip(lower_headers, peer_ip, provider)
+        client_ip_info = _resolve_trusted_client_ip(
+            lower_headers,
+            peer_ip,
+            provider,
+            self.config.trust_forwarded_headers_without_peer_ip,
+        )
         client_ip = client_ip_info[0] if client_ip_info is not None else None
         if _is_ip_in_compiled_allowlist(client_ip, compiled_ip_allowlist):
             return Pass23RequestContext(False, "ip_allowlist", country, asn, route_label), None
@@ -1622,15 +2465,7 @@ class Pass23Guard:
             and bool(str(policy.get("geo_token") or "").strip())
         )
         public_prefix = client_ip_info[1] if (client_ip_info is not None and not client_ip_info[2]) else None
-        if (
-            geo_lookup_enabled
-            and not used_dev_geo
-            and provider == "auto"
-            and public_prefix is None
-            and resolved_country == "AU"
-        ):
-            resolved_country = "XX"
-            geo_lookup_failed_closed = True
+        edge_geo_confirmed = False
         needs_edge_lookup = (
             geo_lookup_enabled
             and not used_dev_geo
@@ -1649,6 +2484,7 @@ class Pass23Guard:
         if needs_edge_lookup and public_prefix is not None:
             edge_hit = self._lookup_edge_geo(public_prefix, policy)
             if edge_hit is not None:
+                edge_geo_confirmed = True
                 edge_country, edge_asn, edge_vpn = edge_hit
                 if provider in ("edge", "auto"):
                     resolved_country = edge_country
@@ -1658,17 +2494,26 @@ class Pass23Guard:
                     resolved_asns.append(edge_asn)
                 edge_is_au_vpn = edge_is_au_vpn or edge_vpn
             elif (
-                provider == "edge"
-                or (provider == "auto" and not fail_open)
+                provider in ("edge", "auto")
                 or (is_pinned_cdn and self.config.fail_closed_on_geo_lookup_error and not fail_open)
             ):
                 resolved_country = "XX"
                 geo_lookup_failed_closed = True
+        if (
+            provider == "auto"
+            and not used_dev_geo
+            and not edge_geo_confirmed
+            and resolved_country == "AU"
+        ):
+            resolved_country = "XX"
+            geo_lookup_failed_closed = True
 
         au_vpn_asns = compiled_au_vpn_asns
         matched_vpn_asn = next((a for a in resolved_asns if a in au_vpn_asns), None)
         effective_asn = matched_vpn_asn if matched_vpn_asn is not None else (resolved_asns[0] if resolved_asns else None)
         is_au_vpn = resolved_country == "AU" and block_au_vpns and (edge_is_au_vpn or matched_vpn_asn is not None)
+        meta["route_pattern"] = route_label
+        meta["country"] = resolved_country
 
         # Check local header token (`X-23Pass-Token` / `Authorization: Bearer v3py.` or `v2py.`) or cookie (<0.1 ms)
         # with identical geo-jump revocation, monotonic strength & hardware-key enforcement
@@ -1859,6 +2704,20 @@ class Pass23Guard:
                 None,
             )
 
+        meta["reason"] = (
+            "insufficient_strength"
+            if (missing_scopes_from_session or required_scopes or missing_hardware_key_from_session)
+            else (
+                "all_traffic"
+                if gate_policy == "all_traffic"
+                else (
+                    "au_vpn"
+                    if is_au_vpn
+                    else ("asn_unavailable" if geo_lookup_failed_closed else "foreign")
+                )
+            )
+        )
+
         if policy.get("mode") == "monitor":
             return (
                 Pass23RequestContext(
@@ -1909,7 +2768,23 @@ class Pass23Guard:
         is_nav = method.upper() in ("GET", "HEAD") and "text/html" in accept
         unauth_action = (matched_rule or {}).get("unauth_action", "auto")
         if unauth_action == "redirect" or (unauth_action == "auto" and is_nav):
-            return None, (302, [("location", verify_url), ("cache-control", "no-store"), *clear_cookie_headers], b"")
+            cb_state_val = _sign_callback_state_cookie(self.cookie_secret, expected_host)
+            state_cookie_name = DEV_CALLBACK_STATE_COOKIE_NAME if allow_dev_cookie else CALLBACK_STATE_COOKIE_NAME
+            state_cookie_parts = [
+                f"{state_cookie_name}={cb_state_val}",
+                "Path=/",
+                f"Max-Age={CALLBACK_STATE_TTL_SECONDS}",
+                "HttpOnly",
+                "SameSite=Lax" if allow_dev_cookie else "SameSite=None",
+            ]
+            if not allow_dev_cookie:
+                state_cookie_parts.append("Secure")
+            state_cookie_hdr = ("set-cookie", "; ".join(state_cookie_parts))
+            return None, (
+                302,
+                [("location", verify_url), ("cache-control", "no-store"), *clear_cookie_headers, state_cookie_hdr],
+                b"",
+            )
 
         status = 403 if unauth_action == "block_403" else 401
         err_body: Dict[str, Any] = {

@@ -1,7 +1,9 @@
 import asyncio
+import base64
 import json
 import time
 import unittest
+import urllib.error
 import urllib.parse
 from io import BytesIO
 
@@ -83,12 +85,27 @@ class Pass23PythonSdkTests(unittest.TestCase):
         )
         self.assertIsNotNone(resp)
         self.assertEqual(resp[0], 302)
+        state_cookie = next(
+            (v.split(";")[0] for k, v in resp[1] if k.lower() == "set-cookie" and v.startswith("__Host-23pass_cb_state=")),
+            "",
+        )
+        self.assertTrue(state_cookie.startswith("__Host-23pass_cb_state="))
 
-        # Callback sets 30-day cookie
-        ctx, resp = guard.evaluate(
+        # Callback WITHOUT state cookie is rejected 403 (Login CSRF defense)
+        _, no_state_resp = guard.evaluate(
             method="POST", path="/__23pass/callback", query_string="", scheme="https",
             host="portal.example.com.au",
             headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body_bytes=b"pass_token=valid_tok&next=%2Fadmin%2Fpanel",
+        )
+        self.assertIsNotNone(no_state_resp)
+        self.assertEqual(no_state_resp[0], 403)
+
+        # Callback WITH valid state cookie sets 30-day cookie
+        ctx, resp = guard.evaluate(
+            method="POST", path="/__23pass/callback", query_string="", scheme="https",
+            host="portal.example.com.au",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": state_cookie},
             body_bytes=b"pass_token=valid_tok&next=%2Fadmin%2Fpanel",
         )
         self.assertEqual(resp[0], 303)
@@ -111,12 +128,16 @@ class Pass23PythonSdkTests(unittest.TestCase):
         )
         self.assertIsNotNone(resp)
         self.assertEqual(resp[0], 302)
+        pl_state_cookie = next(
+            (v.split(";")[0] for k, v in resp[1] if k.lower() == "set-cookie" and v.startswith("__Host-23pass_cb_state=")),
+            "",
+        )
 
         # Overseas Australian verifying from PL can browse from PL (no redirect loop), but PL->RU jump revokes
         ctx, resp = guard.evaluate(
             method="POST", path="/__23pass/callback", query_string="", scheme="https",
             host="portal.example.com.au",
-            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "PL"},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "PL", "Cookie": pl_state_cookie},
             body_bytes=b"pass_token=valid_tok&next=%2Fadmin%2Fpanel",
         )
         self.assertEqual(resp[0], 303)
@@ -272,6 +293,10 @@ class Pass23PythonSdkTests(unittest.TestCase):
         )
         self.assertIsNotNone(resp)
         self.assertEqual(resp[0], 302)
+        lite_state_cookie = next(
+            (v.split(";")[0] for k, v in resp[1] if k.lower() == "set-cookie" and v.startswith("__Host-23pass_cb_state=")),
+            "",
+        )
 
         # 3. Legitimate lite_sms callback cookie passes /lite/* but is rejected on standard /admin/*
         ctx, resp = guard.evaluate(
@@ -280,7 +305,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
             query_string="",
             scheme="https",
             host="portal.example.com.au",
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": lite_state_cookie},
             body_bytes=b"pass_token=tok_lite&next=%2Flite%2Ffeed",
         )
         self.assertEqual(resp[0], 303)
@@ -385,13 +410,21 @@ class Pass23PythonSdkTests(unittest.TestCase):
         )
 
         # 1. default_id_bank satisfies /standard/* but NOT /strong/*
+        _, gate_std = guard.evaluate(
+            method="GET", path="/standard/home", query_string="", scheme="https",
+            host="portal.example.com.au", headers={"CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        std_state_cookie = next(
+            (v.split(";")[0] for k, v in gate_std[1] if k.lower() == "set-cookie" and v.startswith("__Host-23pass_cb_state=")),
+            "",
+        )
         _, resp = guard.evaluate(
             method="POST",
             path="/__23pass/callback",
             query_string="",
             scheme="https",
             host="portal.example.com.au",
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": std_state_cookie},
             body_bytes=b"pass_token=tok_std_bank&next=%2Fstandard%2Fhome",
         )
         self.assertEqual(resp[0], 303)
@@ -420,6 +453,10 @@ class Pass23PythonSdkTests(unittest.TestCase):
         )
         self.assertIsNotNone(resp)
         self.assertEqual(resp[0], 302)
+        strong_state_cookie = next(
+            (v.split(";")[0] for k, v in resp[1] if k.lower() == "set-cookie" and v.startswith("__Host-23pass_cb_state=")),
+            "",
+        )
 
         # 2. strong_id_sms_bank satisfies /strong/*
         _, resp = guard.evaluate(
@@ -428,7 +465,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
             query_string="",
             scheme="https",
             host="portal.example.com.au",
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": strong_state_cookie},
             body_bytes=b"pass_token=tok_strong&next=%2Fstrong%2Fvault",
         )
         self.assertEqual(resp[0], 303)
@@ -994,7 +1031,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIsNone(ctx_bad)
         self.assertIsNotNone(resp_bad)
         self.assertEqual(resp_bad[0], 403)
-        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.4.0")
+        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.5.0")
 
         # Valid probe returns 200 with HMAC proof
         ctx_ok, resp_ok = guard.evaluate(
@@ -1200,6 +1237,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
             Pass23Config(
                 site_key="pk_live_py_age",
                 secret_key="sk_live_py_age_secret",
+                trusted_geo_provider="cloudflare",
                 local_only=True,
                 fallback_policy=policy,
             )
@@ -1689,6 +1727,14 @@ class Pass23PythonSdkTests(unittest.TestCase):
             ),
             opener=fake_opener,
         )
+        _, gate_zero = guard_default.evaluate(
+            method="GET", path="/transfers/new", query_string="", scheme="https",
+            host="transfers.example.com.au", headers={"CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        zero_state_cookie = next(
+            (v.split(";")[0] for k, v in gate_zero[1] if k.lower() == "set-cookie" and v.startswith("__Host-23pass_cb_state=")),
+            "",
+        )
         now_before = int(time.time())
         _, cb_default = guard_default.evaluate(
             method="POST",
@@ -1696,7 +1742,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
             query_string="",
             scheme="https",
             host="transfers.example.com.au",
-            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "AU"},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "AU", "Cookie": zero_state_cookie},
             body_bytes=b"pass_token=tok_py_zero&next=%2Ftransfers%2Fnew",
         )
         self.assertIsNotNone(cb_default)
@@ -1725,6 +1771,14 @@ class Pass23PythonSdkTests(unittest.TestCase):
             ),
             opener=fake_opener,
         )
+        _, gate_custom = guard_custom.evaluate(
+            method="GET", path="/transfers/new", query_string="", scheme="https",
+            host="transfers.example.com.au", headers={"CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        custom_state_cookie = next(
+            (v.split(";")[0] for k, v in gate_custom[1] if k.lower() == "set-cookie" and v.startswith("__Host-23pass_cb_state=")),
+            "",
+        )
         now_custom = int(time.time())
         _, cb_custom = guard_custom.evaluate(
             method="POST",
@@ -1732,7 +1786,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
             query_string="",
             scheme="https",
             host="transfers.example.com.au",
-            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "AU"},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "CF-IPCountry": "AU", "Cookie": custom_state_cookie},
             body_bytes=b"pass_token=tok_py_zero&next=%2Ftransfers%2Fnew",
         )
         set_cookie_custom = dict((k.lower(), v) for k, v in cb_custom[1])["set-cookie"]
@@ -1967,13 +2021,21 @@ class Pass23PythonSdkTests(unittest.TestCase):
 
         # Open redirect /\\evil.com and CRLF in next are sanitized to "/"
         guard = Pass23Guard(cfg, opener=fake_opener)
+        _, gate_mw = guard.evaluate(
+            method="GET", path="/ws/chat", query_string="", scheme="https",
+            host="mw.example.com.au", headers={"CF-IPCountry": "US", "Accept": "text/html"},
+        )
+        mw_state_cookie = next(
+            (v.split(";")[0] for k, v in gate_mw[1] if k.lower() == "set-cookie" and v.startswith("__Host-23pass_cb_state=")),
+            "",
+        )
         _, cb_resp = guard.evaluate(
             method="GET",
             path="/__23pass/callback",
             query_string="pass_token=tok_1&next=%2F%5Cevil.com",
             scheme="https",
             host="mw.example.com.au",
-            headers={"CF-IPCountry": "AU"},
+            headers={"CF-IPCountry": "AU", "Cookie": mw_state_cookie},
         )
         self.assertEqual(dict((k.lower(), v) for k, v in cb_resp[1])["location"], "/")
 
@@ -2441,6 +2503,624 @@ class Pass23PythonSdkTests(unittest.TestCase):
         asyncio.run(mw(scope, receive, send))
         self.assertFalse(upstream_called)
         self.assertEqual(sent_messages[0]["status"], 401)
+
+    def test_unpinned_missing_peer_ip_fails_closed_unless_explicitly_opted_in(self):
+        from pass23.client import _resolve_trusted_client_ip
+
+        hdrs = {
+            "cf-connecting-ip": "1.128.0.1",
+            "x-forwarded-for": "1.128.0.1, 8.8.8.8",
+        }
+        # Default fail-closed when peer_ip is absent on an unpinned origin
+        self.assertIsNone(_resolve_trusted_client_ip(hdrs, None, "auto"))
+        # Explicit opt-in returns rightmost public XFF (ignoring CF-Connecting-IP)
+        opt_in = _resolve_trusted_client_ip(hdrs, None, "auto", trust_forwarded_without_peer_ip=True)
+        self.assertIsNotNone(opt_in)
+        self.assertEqual(opt_in[0], "8.8.8.8")
+        # Behind a private reverse-proxy peer_ip, rightmost public XFF still works automatically
+        behind_proxy = _resolve_trusted_client_ip(hdrs, "10.0.0.5", "auto")
+        self.assertIsNotNone(behind_proxy)
+        self.assertEqual(behind_proxy[0], "8.8.8.8")
+
+    def test_verify_token_syncs_dashboard_fail_open_and_monitor_missing_token(self):
+        secret = "sk_live_py_action_fail_open_sync_001"
+        origin = "https://auth.23pass.com"
+
+        class _FakeResp:
+            def __init__(self, payload: dict, status: int = 200):
+                self._raw = json.dumps(payload).encode("utf-8")
+                self.status = status
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 1. Monitor onboarding forwards empty token and caches fail_open=True from server
+        seen_tokens = []
+
+        def opener_monitor(req, timeout=3.0):
+            body = json.loads(req.data.decode("utf-8"))
+            seen_tokens.append(body.get("token"))
+            return _FakeResp(
+                {
+                    "valid": True,
+                    "code": "monitor_missing_token",
+                    "kyc_lane": "monitor_pass",
+                    "kyc_verified": False,
+                    "fail_open": True,
+                }
+            )
+
+        res1 = verify_token("", secret, auth_origin=origin, opener=opener_monitor)
+        self.assertEqual(seen_tokens, [""])
+        self.assertTrue(res1.valid)
+        self.assertEqual(res1.kyc_lane, "monitor_pass")
+        self.assertTrue(res1.fail_open)
+
+        # 2. Network error inherits cached Dashboard fail_open=True
+        def opener_network_err(req, timeout=3.0):
+            raise ConnectionError("network down")
+
+        res2 = verify_token("", secret, auth_origin=origin, opener=opener_network_err)
+        self.assertTrue(res2.valid)
+        self.assertTrue(res2.fail_open)
+        self.assertEqual(res2.code, "fail_open_network_error")
+
+        # 3. Live 400 rejection is NEVER bypassed even with fail_open=True
+        def opener_400(req, timeout=3.0):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                BytesIO(
+                    json.dumps(
+                        {"valid": False, "code": "missing_token", "fail_open": True}
+                    ).encode("utf-8")
+                ),
+            )
+
+        res3 = verify_token(
+            "", secret, auth_origin=origin, fail_open=True, opener=opener_400
+        )
+        self.assertFalse(res3.valid)
+        self.assertEqual(res3.code, "missing_token")
+
+        # 4. Switching to Enforce returns fail_open=False -> next outage fails closed automatically
+        def opener_enforce(req, timeout=3.0):
+            return _FakeResp(
+                {
+                    "valid": True,
+                    "kyc_lane": "default_id_sms",
+                    "kyc_verified": True,
+                    "fail_open": False,
+                }
+            )
+
+        res4 = verify_token("tok_enforced_12345", secret, auth_origin=origin, opener=opener_enforce)
+        self.assertTrue(res4.valid)
+        self.assertFalse(res4.fail_open)
+
+        res5 = verify_token("tok_enforced_12345", secret, auth_origin=origin, opener=opener_network_err)
+        self.assertFalse(res5.valid)
+        self.assertEqual(res5.code, "network_error")
+
+    def test_tightened_json_callback_same_origin_check(self):
+        """MED-07: same-site subdomains & headerless JSON POSTs must require callback state."""
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_med07",
+            "hostname": "app.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [{"pattern": "/admin/*", "methods": [], "gate_policy": "all_traffic"}],
+            "gate_policy": "all_traffic",
+            "fail_open": False,
+        }
+
+        def fake_opener(req, timeout=3.0):
+            return _FakeResp(
+                {
+                    "valid": True,
+                    "user_id": "usr_py_csrf",
+                    "country": "AU",
+                    "kyc_lane": "default_id_sms",
+                    "kyc_strength": "standard",
+                    "token_use": "callback",
+                },
+                200,
+            )
+
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_med07",
+                secret_key="sk_live_py_med07_secret",
+                trusted_geo_provider="cloudflare",
+                local_only=True,
+                fallback_policy=policy,
+            ),
+            opener=fake_opener,
+        )
+
+        # 1. Sibling subdomain Sec-Fetch-Site: same-site -> 403 missing_callback_state
+        _, resp_same_site = guard.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="app.example.com.au",
+            headers={
+                "Content-Type": "application/json",
+                "Sec-Fetch-Site": "same-site",
+                "Origin": "https://sub.app.example.com.au",
+                "CF-IPCountry": "AU",
+            },
+            body_bytes=json.dumps({"pass_token": "tok_1", "next": "/admin"}).encode("utf-8"),
+        )
+        self.assertEqual(resp_same_site[0], 403)
+        self.assertEqual(json.loads(resp_same_site[2].decode("utf-8"))["code"], "missing_callback_state")
+
+        # 2. Missing both Sec-Fetch-Site and Origin -> 403 missing_callback_state
+        _, resp_bare = guard.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="app.example.com.au",
+            headers={"Content-Type": "application/json", "CF-IPCountry": "AU"},
+            body_bytes=json.dumps({"pass_token": "tok_2", "next": "/admin"}).encode("utf-8"),
+        )
+        self.assertEqual(resp_bare[0], 403)
+        self.assertEqual(json.loads(resp_bare[2].decode("utf-8"))["code"], "missing_callback_state")
+
+        # 3. Sec-Fetch-Site: same-origin succeeds
+        _, resp_so = guard.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="app.example.com.au",
+            headers={
+                "Content-Type": "application/json",
+                "Sec-Fetch-Site": "same-origin",
+                "CF-IPCountry": "AU",
+            },
+            body_bytes=json.dumps({"pass_token": "tok_3", "next": "/admin"}).encode("utf-8"),
+        )
+        self.assertEqual(resp_so[0], 303)
+
+        # 4. Absent Sec-Fetch-Site + exact canonical Origin succeeds
+        _, resp_origin = guard.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="app.example.com.au",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "https://app.example.com.au",
+                "CF-IPCountry": "AU",
+            },
+            body_bytes=json.dumps({"pass_token": "tok_4", "next": "/admin"}).encode("utf-8"),
+        )
+        self.assertEqual(resp_origin[0], 303)
+
+    def test_uncollapsed_matrix_and_encoded_dot_protect_listed_matching(self):
+        """MED-08: matrix-parameter & encoded dot-segment paths must still match protected_routes."""
+        from pass23.client import normalize_uncollapsed_pathname
+
+        self.assertEqual(normalize_uncollapsed_pathname("/admin/..;x/users/"), "/admin/..;x/users")
+        self.assertEqual(normalize_uncollapsed_pathname("/api//users/%2e%2e/profile/"), "/api/users/%2e%2e/profile")
+
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_med08",
+            "hostname": "app.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/public/*", "methods": [], "gate_policy": "foreign_only", "min_identity_strength": "lite", "unauth_action": "redirect"},
+                {"pattern": "/admin/*", "methods": [], "gate_policy": "all_traffic", "min_identity_strength": "strong", "unauth_action": "block_403"},
+                {"pattern": "/api/users/*", "methods": [], "gate_policy": "all_traffic", "min_identity_strength": "standard", "unauth_action": "json_401"},
+            ],
+            "bypass_paths": ["/public/*"],
+            "gate_policy": "foreign_only",
+            "fail_open": False,
+        }
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_med08",
+                secret_key="sk_live_py_med08_secret",
+                trusted_geo_provider="cloudflare",
+                local_only=True,
+                fallback_policy=policy,
+            )
+        )
+
+        for tricky in ("/admin/..;x/users", "/%61dmin/..;x/users", "/admin;v=1/..;x/users"):
+            ctx, resp = guard.evaluate(
+                method="GET",
+                path=tricky,
+                query_string="",
+                scheme="https",
+                host="app.example.com.au",
+                headers={"CF-IPCountry": "AU", "Accept": "application/json"},
+            )
+            self.assertIsNone(ctx, f"Expected block on {tricky}")
+            self.assertEqual(resp[0], 403, f"Expected 403 on {tricky}")
+
+        ctx_dot, resp_dot = guard.evaluate(
+            method="GET",
+            path="/api/users/%2e%2e/profile",
+            query_string="",
+            scheme="https",
+            host="app.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_dot)
+        self.assertEqual(resp_dot[0], 401)
+
+        # Overlapping rules across /public/../admin/panel merge with strictest-wins (block_403)
+        ctx_ov, resp_ov = guard.evaluate(
+            method="GET",
+            path="/public/../admin/panel",
+            query_string="",
+            scheme="https",
+            host="app.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        self.assertIsNone(ctx_ov)
+        self.assertEqual(resp_ov[0], 403)
+
+    def test_auto_mode_never_trusts_unverified_cdn_geo_headers_and_callback_resets_on_geo_failure(self):
+        """MED-09: auto mode fails closed on geo_lookup=False, fail_open=True + geo error, and callback geo outage."""
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_med09",
+            "hostname": "shop.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/checkout/*", "methods": [], "gate_policy": "foreign_only", "unauth_action": "json_401"},
+            ],
+            "gate_policy": "foreign_only",
+            "fail_open": True,
+            "geo_token": "g1.eyJzayI6InBrX2xpdmVfcHlfbWVkMDkifQ.sig0123456789",
+        }
+
+        def failing_geo_opener(req, timeout=3.0):
+            if req.full_url.endswith("/api/v1/policy"):
+                return _FakeResp(policy, 200)
+            if req.full_url.endswith("/api/v1/geo"):
+                raise OSError("geo outage")
+            if req.full_url.endswith("/api/v1/verify"):
+                return _FakeResp(
+                    {
+                        "valid": True,
+                        "user_id": "usr_cb_med09",
+                        "country": "AU",
+                        "kyc_lane": "default_id_sms",
+                        "kyc_strength": "standard",
+                        "token_use": "callback",
+                    },
+                    200,
+                )
+            raise AssertionError(req.full_url)
+
+        # 1. geo_lookup=False in auto mode rejects spoofed CF-IPCountry: AU
+        guard_disabled = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_med09",
+                secret_key="sk_live_py_med09_secret",
+                trusted_geo_provider="auto",
+                geo_lookup=False,
+                local_only=True,
+                fallback_policy=policy,
+            )
+        )
+        ctx_d, resp_d = guard_disabled.evaluate(
+            method="GET",
+            path="/checkout/start",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_d)
+        self.assertEqual(resp_d[0], 401)
+        self.assertIn(b"reason=geo_unverified", resp_d[2])
+
+        # 2. fail_open=True + /api/v1/geo outage in auto mode MUST NOT grant domestic_fastpath from spoofed CF-IPCountry: AU
+        guard_failopen = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_med09",
+                secret_key="sk_live_py_med09_secret",
+                trusted_geo_provider="auto",
+                fail_open=True,
+                fallback_policy=policy,
+            ),
+            opener=failing_geo_opener,
+        )
+        ctx_fo, resp_fo = guard_failopen.evaluate(
+            method="GET",
+            path="/checkout/start",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "application/json"},
+            peer_ip="1.128.42.19",
+        )
+        self.assertIsNone(ctx_fo)
+        self.assertEqual(resp_fo[0], 401)
+        self.assertIn(b"reason=geo_unverified", resp_fo[2])
+
+        # 3. Callback when /api/v1/geo fails in auto mode resets cb_country='XX' (never seals spoofed session_country='AU')
+        _, cb_resp = guard_failopen.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={
+                "Content-Type": "application/json",
+                "Sec-Fetch-Site": "same-origin",
+                "CF-IPCountry": "AU",
+            },
+            body_bytes=json.dumps({"pass_token": "tok_cb_geo_err", "next": "/checkout/start"}).encode("utf-8"),
+            peer_ip="1.128.42.19",
+        )
+        self.assertEqual(cb_resp[0], 303)
+        set_cookie = dict((k.lower(), v) for k, v in cb_resp[1])["set-cookie"]
+        raw_val = set_cookie.split(";", 1)[0].split("=", 1)[1]
+        claims = guard_failopen._verify_cookie(raw_val, "shop.example.com.au")
+        self.assertIsNotNone(claims)
+        self.assertNotIn("session_country", claims)
+
+    def test_python_guard_batches_metrics_without_url_pii_and_is_fail_silent(self) -> None:
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_metrics",
+            "hostname": "shop.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/checkout/*", "methods": ["GET"], "unauth_action": "redirect"}
+            ],
+            "gate_policy": "foreign_only",
+            "min_identity_strength": "standard",
+            "block_au_vpns": True,
+            "au_vpn_asns": [212238],
+            "auth_origin": "https://auth.23pass.com",
+        }
+        posted: List[Dict[str, Any]] = []
+
+        def fake_opener(req: Any, timeout: float = 2.0) -> Any:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("/api/v1/policy"):
+                return _FakeHttpResp(200, json.dumps(policy).encode("utf-8"))
+            if url.endswith("/api/v1/metrics"):
+                posted.append(
+                    {
+                        "auth": req.get_header("Authorization"),
+                        "body": json.loads(req.data.decode("utf-8")),
+                    }
+                )
+                return _FakeHttpResp(200, b'{"ok":true}')
+            return _FakeHttpResp(404, b"{}")
+
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_metrics",
+                secret_key="sk_live_py_metrics_secret",
+                trusted_geo_provider="cloudflare",
+                fallback_policy=policy,
+            ),
+            opener=fake_opener,
+        )
+        # Foreign request with PII in path & query -> must only record '/checkout/*'
+        ctx_us, resp_us = guard.evaluate(
+            method="GET",
+            path="/checkout/alice@example.com",
+            query_string="ssn=999-99-9999",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={"CF-IPCountry": "US", "Accept": "text/html"},
+        )
+        self.assertIsNone(ctx_us)
+        self.assertEqual(resp_us[0], 302)
+
+        # Clean AU domestic fast-path
+        ctx_au, resp_au = guard.evaluate(
+            method="GET",
+            path="/checkout/cart",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        self.assertIsNotNone(ctx_au)
+        self.assertEqual(ctx_au.decision, "domestic_fastpath")
+        self.assertIsNone(resp_au)
+
+        guard.flush_metrics()
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["auth"], "Bearer sk_live_py_metrics_secret")
+        serialized = json.dumps(posted[0]["body"])
+        self.assertNotIn("alice@example.com", serialized)
+        self.assertNotIn("999-99-9999", serialized)
+        self.assertEqual(len(posted[0]["body"]["routes"]), 1)
+        route_row = posted[0]["body"]["routes"][0]
+        self.assertEqual(route_row["route_pattern"], "/checkout/*")
+        self.assertEqual(route_row["total_requests"], 2)
+        self.assertEqual(route_row["visitors_count"], 2)
+        self.assertEqual(route_row["blocks_total"], 1)
+        self.assertEqual(route_row["blocks_redirect"], 1)
+        self.assertEqual(route_row["domestic_fastpath"], 1)
+        self.assertEqual(route_row["reason_foreign"], 1)
+
+        # Opt-out report_metrics=False sends nothing
+        opt_out_calls = 0
+
+        def opt_out_opener(req: Any, timeout: float = 2.0) -> Any:
+            nonlocal opt_out_calls
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("/api/v1/policy"):
+                return _FakeHttpResp(200, json.dumps(policy).encode("utf-8"))
+            if url.endswith("/api/v1/metrics"):
+                opt_out_calls += 1
+            return _FakeHttpResp(200, b"{}")
+
+        quiet_guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_metrics",
+                secret_key="sk_live_py_metrics_secret",
+                trusted_geo_provider="cloudflare",
+                report_metrics=False,
+                fallback_policy=policy,
+            ),
+            opener=opt_out_opener,
+        )
+        quiet_guard.evaluate(
+            method="GET",
+            path="/checkout/x",
+            query_string="",
+            scheme="https",
+            host="shop.example.com.au",
+            headers={"CF-IPCountry": "US", "Accept": "text/html"},
+        )
+        quiet_guard.flush_metrics()
+        self.assertEqual(opt_out_calls, 0)
+
+    def test_cross_site_html_callback_same_origin_retry_and_csrf_protection(self):
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_cb_retry",
+            "hostname": "demo.23pass.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [
+                {"pattern": "/transfers*", "methods": [], "gate_policy": "all_traffic", "unauth_action": "redirect"},
+            ],
+            "gate_policy": "foreign_only",
+            "fail_open": False,
+        }
+        verify_calls = 0
+
+        def fake_opener(req: Any, timeout: float = 2.0) -> Any:
+            nonlocal verify_calls
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("/api/v1/verify"):
+                verify_calls += 1
+                return _FakeResp(
+                    {
+                        "valid": True,
+                        "user_id": "usr-py-brave",
+                        "jti": f"jti-py-{verify_calls}",
+                        "kyc_lane": "default_id_hardened",
+                        "kyc_strength": "standard",
+                        "country": "AU",
+                    },
+                    200,
+                )
+            return _FakeResp(policy, 200)
+
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_cb_retry",
+                secret_key="sk_live_py_cb_retry_secret",
+                trusted_geo_provider="cloudflare",
+                local_only=True,
+                fallback_policy=policy,
+            ),
+            opener=fake_opener,
+        )
+
+        # 1. Gated redirect sets __Host-23pass_cb_state with Max-Age=1800
+        _, gate_resp = guard.evaluate(
+            method="GET",
+            path="/transfers",
+            query_string="",
+            scheme="https",
+            host="demo.23pass.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "text/html"},
+        )
+        state_set_cookie = next(
+            v for k, v in gate_resp[1] if k.lower() == "set-cookie" and v.startswith("__Host-23pass_cb_state=")
+        )
+        self.assertIn("Max-Age=1800", state_set_cookie)
+        state_cookie = state_set_cookie.split(";")[0]
+
+        payload_b64 = base64.urlsafe_b64encode(json.dumps({"kyc_lane": "default_id_hardened"}).encode("utf-8")).rstrip(b"=").decode("ascii")
+        compact_jwt = f"eyJhbGciOiJFUzI1NiJ9.{payload_b64}.sig_value_012345"
+
+        # 2. Cross-site HTML form POST missing state cookie -> 200 same-origin bounce WITHOUT calling /api/v1/verify
+        _, bounce_resp = guard.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="demo.23pass.com.au",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "text/html",
+                "Sec-Fetch-Site": "cross-site",
+                "Sec-Fetch-Dest": "document",
+                "CF-IPCountry": "AU",
+            },
+            body_bytes=urllib.parse.urlencode({"pass_token": compact_jwt, "next": "/transfers"}).encode("utf-8"),
+        )
+        self.assertEqual(bounce_resp[0], 200)
+        self.assertEqual(verify_calls, 0)
+        self.assertIn(b'name="cb_retry" value="1"', bounce_resp[2])
+
+        # 3. Same-origin retry carrying __Host-23pass_cb_state succeeds 303 and verifies token once
+        _, ok_resp = guard.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="demo.23pass.com.au",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "text/html",
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Dest": "document",
+                "Cookie": state_cookie,
+                "CF-IPCountry": "AU",
+            },
+            body_bytes=urllib.parse.urlencode({"pass_token": compact_jwt, "next": "/transfers", "cb_retry": "1"}).encode("utf-8"),
+        )
+        self.assertEqual(ok_resp[0], 303)
+        self.assertEqual(verify_calls, 1)
+
+        # 4. Same-origin retry WITHOUT state cookie (Login CSRF) is strictly rejected 403 HTML with recovery link
+        _, csrf_resp = guard.evaluate(
+            method="POST",
+            path="/__23pass/callback",
+            query_string="",
+            scheme="https",
+            host="demo.23pass.com.au",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "text/html",
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Dest": "document",
+                "CF-IPCountry": "AU",
+            },
+            body_bytes=urllib.parse.urlencode({"pass_token": compact_jwt, "next": "/transfers", "cb_retry": "1"}).encode("utf-8"),
+        )
+        self.assertEqual(csrf_resp[0], 403)
+        self.assertIn(b'href="/transfers"', csrf_resp[2])
 
 
 if __name__ == "__main__":

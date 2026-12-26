@@ -145,8 +145,14 @@ class Pass23WSGIMiddleware:
             headers["content-type"] = str(environ["CONTENT_TYPE"])
 
         method = str(environ.get("REQUEST_METHOD", "GET")).upper()
-        path = str(environ.get("PATH_INFO", "/"))
-        canonical = canonicalize_pathname(path)
+        script_name = str(environ.get("SCRIPT_NAME", "") or "")
+        path_info = str(environ.get("PATH_INFO", "/") or "/")
+        path = f"{script_name.rstrip('/')}{path_info}" if script_name else path_info
+        raw_uri = environ.get("RAW_URI") or environ.get("REQUEST_URI")
+        raw_path: Optional[str] = (
+            str(raw_uri).split("?", 1)[0] if isinstance(raw_uri, str) and raw_uri else None
+        )
+        canonical = canonicalize_pathname(raw_path or path)
         query_string = str(environ.get("QUERY_STRING", ""))
         scheme = str(environ.get("wsgi.url_scheme", "https"))
         host = environ.get("HTTP_HOST") or "localhost"
@@ -184,6 +190,7 @@ class Pass23WSGIMiddleware:
         ctx, response = self.guard.evaluate(
             method=method,
             path=path,
+            raw_path=raw_path,
             query_string=query_string,
             scheme=scheme,
             host=host,

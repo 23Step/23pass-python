@@ -14,7 +14,7 @@ pip install pass23
 
 ## Quick Start
 
-Set your keys from the [23Pass Dashboard](https://app.23pass.com.au/admin?tab=quickstart) as environment variables:
+Set your keys from the [23Pass Dashboard](https://app.23pass.com.au/admin/quickstart) as environment variables:
 
 ```bash
 export PASS23_SITE_KEY="pk_live_..."
@@ -153,7 +153,7 @@ result = exchange_login_code(
 - **Configure `trusted_geo_provider`** (`"auto"`, `"edge"`, `"cloudflare"`, `"vercel"`, `"cloudfront"`, `"gcp"`, or `"none"`) to match your hosting stack.
 - **Session cookies (`v2py.`) & header tokens:** Signed with `HMAC-SHA256` using `cookie_secret` (defaults to `secret_key`), bound to `aud` (tenant hostname) and verified geo, verified locally in `< 0.1 ms`, and automatically revoked on overseas geo-jump, commercial AU VPN ASN detection, or full profile clear. Supports `0`-day action-only step-up cookies, configurable age checks (`18+` / custom + `+ID`), `X-23Pass-Token` header auth, and 1-time admin break-glass links.
 - **Callback redemption:** `/__23pass/callback` enforces strict CSRF + 120 s handoff TTL, redeems handoff tokens atomically via `POST https://auth.23pass.com/api/v1/verify`, and rejects non-interactive `domestic_fastpath`, `monitor_pass`, and `sdk_action` tokens.
-- **Live Integration Status & Signed Probes:** `pass23` sends `X-23Pass-SDK: pass23-python/2.4.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` for the 23Pass Dashboard **Status** tab and live verification checks (silently ignoring unauthenticated probes).
+- **Live Integration Status & Signed Probes:** `pass23` sends `X-23Pass-SDK: pass23-python/2.5.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` for the 23Pass Dashboard **Status** tab and live verification checks (silently ignoring unauthenticated probes).
 - See [SECURITY.md](./SECURITY.md) for responsible disclosure.
 
 ## Documentation & License

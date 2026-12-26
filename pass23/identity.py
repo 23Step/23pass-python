@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-from .client import _SAFE_URL_OPENER, _validate_outbound_origin
+from .client import SDK_VERSION, _SAFE_URL_OPENER, _validate_outbound_origin
 
 DEFAULT_IDENTITY_API_ORIGIN = "https://app.23pass.com.au"
 
@@ -47,7 +47,7 @@ def _api_request(
             "Authorization": f"Bearer {clean_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "pass23-python/2.4.0",
+            "User-Agent": f"pass23-python/{SDK_VERSION}",
         },
     )
     try:
@@ -82,6 +82,9 @@ def create_identity_session(
     expected_mobile: Optional[str] = None,
     expected_bsb: Optional[str] = None,
     expected_account_number: Optional[str] = None,
+    expected_email: Optional[str] = None,
+    expected_pairwise_sub: Optional[str] = None,
+    on_behalf_of: Optional[str] = None,
     return_url: Optional[str] = None,
     webhook_url: Optional[str] = None,
     client_reference_id: Optional[str] = None,
@@ -113,6 +116,12 @@ def create_identity_session(
         payload["expected_bsb"] = expected_bsb
     if expected_account_number:
         payload["expected_account_number"] = expected_account_number
+    if expected_email:
+        payload["expected_email"] = expected_email
+    if expected_pairwise_sub:
+        payload["expected_pairwise_sub"] = expected_pairwise_sub
+    if on_behalf_of:
+        payload["on_behalf_of"] = on_behalf_of
     if return_url:
         payload["return_url"] = return_url
     if webhook_url:

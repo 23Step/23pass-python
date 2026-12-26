@@ -49,12 +49,17 @@ class TestPass23Identity(unittest.TestCase):
                 secret_key="sk_live_py_123456",
                 type="document_selfie",
                 min_age=18,
+                expected_pairwise_sub="p23id_0123456789abcdef0123456789ab",
                 return_url="https://app.example.com.au/done",
                 options={"allow_returning_passkey": True},
             )
             self.assertEqual(created["id"], "ids_py_01")
             self.assertEqual(captured[0]["method"], "POST")
             self.assertEqual(captured[0]["auth"], "Bearer sk_live_py_123456")
+            self.assertEqual(
+                captured[0]["body"]["expected_pairwise_sub"],
+                "p23id_0123456789abcdef0123456789ab",
+            )
             self.assertEqual(
                 captured[0]["body"]["options"], {"allow_returning_passkey": True}
             )
