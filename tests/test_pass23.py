@@ -3005,7 +3005,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
         policy = {
             "version": 1,
             "site_key": "pk_live_py_cb_retry",
-            "hostname": "demo.23pass.com.au",
+            "hostname": "try23pass.com.au",
             "status": "active",
             "mode": "enforce",
             "route_strategy": "protect_listed",
@@ -3052,7 +3052,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
             path="/transfers",
             query_string="",
             scheme="https",
-            host="demo.23pass.com.au",
+            host="try23pass.com.au",
             headers={"CF-IPCountry": "AU", "Accept": "text/html"},
         )
         state_set_cookie = next(
@@ -3070,7 +3070,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
             path="/__23pass/callback",
             query_string="",
             scheme="https",
-            host="demo.23pass.com.au",
+            host="try23pass.com.au",
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
                 "Accept": "text/html",
@@ -3090,7 +3090,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
             path="/__23pass/callback",
             query_string="",
             scheme="https",
-            host="demo.23pass.com.au",
+            host="try23pass.com.au",
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
                 "Accept": "text/html",
@@ -3110,7 +3110,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
             path="/__23pass/callback",
             query_string="",
             scheme="https",
-            host="demo.23pass.com.au",
+            host="try23pass.com.au",
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
                 "Accept": "text/html",
