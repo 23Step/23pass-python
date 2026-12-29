@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -258,6 +259,10 @@ def redact_identity_session(
     )
 
 
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_MAX_WEBHOOK_V1_SIGNATURES = 8
+
+
 def verify_webhook_signature(
     raw_body: str | bytes,
     signature_header: Optional[str],
@@ -280,10 +285,13 @@ def verify_webhook_signature(
         key, val = part.split("=", 1)
         key = key.strip()
         val = val.strip()
-        if key == "t" and val.isascii() and val.isdigit():
-            timestamp = int(val)
-        elif key == "v1" and val:
-            signatures.append(val.lower())
+        if key == "t" and val.isascii() and val.isdigit() and 1 <= len(val) <= 12:
+            parsed_ts = int(val)
+            if parsed_ts > 0:
+                timestamp = parsed_ts
+        elif key == "v1" and _HEX64_RE.match(val):
+            if len(signatures) < _MAX_WEBHOOK_V1_SIGNATURES:
+                signatures.append(val.lower())
 
     if not timestamp or not signatures:
         return False, "malformed_signature_header"

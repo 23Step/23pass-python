@@ -921,6 +921,8 @@ _UNAUTH_ACTION_RANK: Dict[str, int] = {
     "block_403": 3,
 }
 
+CONFLICTING_EMAIL_POLICY_HASH_SENTINEL = "__pass23_conflicting_email_policy__"
+
 
 def _merge_protected_route_rules(
     matched_rules: List[Dict[str, Any]],
@@ -937,13 +939,13 @@ def _merge_protected_route_rules(
     raw_policy_countries = policy.get("allowed_countries")
     policy_countries = (
         [str(c).strip().upper() for c in raw_policy_countries if isinstance(c, str) and c.strip()]
-        if isinstance(raw_policy_countries, list) and len(raw_policy_countries) > 0
+        if isinstance(raw_policy_countries, list)
         else ["AU"]
     )
     raw_policy_physical = policy.get("allowed_physical_countries")
     policy_physical_countries = (
         [str(c).strip().upper() for c in raw_policy_physical if isinstance(c, str) and c.strip()]
-        if isinstance(raw_policy_physical, list) and len(raw_policy_physical) > 0
+        if isinstance(raw_policy_physical, list)
         else ["*"]
     )
     policy_email_hash = (
@@ -1034,8 +1036,12 @@ def _merge_protected_route_rules(
             eff_eh = str(r_eh).strip() if isinstance(r_eh, str) and r_eh.strip() else None
         else:
             eff_eh = policy_email_hash
-        if eff_eh and not merged_email_hash:
-            merged_email_hash = eff_eh
+        if eff_eh:
+            if merged_email_hash is None:
+                merged_email_hash = eff_eh
+            elif merged_email_hash != eff_eh:
+                # MED-18: Fail closed on conflicting email_policy_hash digests across overlapping rules.
+                merged_email_hash = CONFLICTING_EMAIL_POLICY_HASH_SENTINEL
 
         raw_scopes = rule.get("required_scopes")
         if isinstance(raw_scopes, list):
@@ -2426,17 +2432,17 @@ class Pass23Guard:
             cb_is_au_vpn = cb_country == "AU" and cb_block_au_vpns and (
                 cb_edge_is_au_vpn or any(a in cb_au_vpn_asns for a in cb_asns)
             )
-            if not res.user_id:
+            if not isinstance(res.user_id, str) or not res.user_id.strip():
                 return None, _build_callback_state_error_response(
                     code="missing_user_id",
                     error="Verification response did not contain a valid user identifier.",
                     next_path=next_path,
                     expected_host=expected_host,
-                    is_html_browser=is_html_browser,
+                    is_html_browser=is_html_browser_nav,
                 )
             now_ts = int(time.time())
             cookie_payload: Dict[str, Any] = {
-                "sub": res.user_id,
+                "sub": res.user_id.strip(),
                 "aud": expected_host,
                 "country": res.country or "AU",
                 "lane": res.kyc_lane,
@@ -2590,10 +2596,10 @@ class Pass23Guard:
             effective_allowed_physical_countries = [
                 str(c).strip().upper() for c in raw_rule_physical if isinstance(c, str) and c.strip()
             ]
-        elif isinstance(raw_site_physical, list) and len(raw_site_physical) > 0:
+        elif isinstance(raw_site_physical, list):
             effective_allowed_physical_countries = [
                 str(c).strip().upper() for c in raw_site_physical if isinstance(c, str) and c.strip()
-            ] or ["*"]
+            ]
         else:
             effective_allowed_physical_countries = ["*"]
 
@@ -2882,7 +2888,10 @@ class Pass23Guard:
                 )
                 email_policy_satisfied = (
                     not effective_email_policy_hash
-                    or claims.get("email_policy_hash") == effective_email_policy_hash
+                    or (
+                        effective_email_policy_hash != CONFLICTING_EMAIL_POLICY_HASH_SENTINEL
+                        and claims.get("email_policy_hash") == effective_email_policy_hash
+                    )
                 )
                 raw_rms = claims.get("records_match_status")
                 claim_rms = (

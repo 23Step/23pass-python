@@ -3626,6 +3626,313 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertNotIn("evil.attacker.example", loc)
         self.assertIn("tor.example.com.au", loc)
 
+    def test_internal_pentest_v3_empty_arrays_email_conflict_missing_uid_and_raw_uri(self) -> None:
+        """HIGH-14, MED-18, MED-19, LOW-13: empty country arrays fail closed, conflicting email_policy_hash fails closed, missing/whitespace user_id avoids NameError, and ASGI/WSGI raw path extraction strips absolute-form host/?/#."""
+        # 1. HIGH-14: Site-level explicit [] / invalid-only country arrays fail closed (both direct and via multi-rule merge)
+        empty_site_guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_v3_empty",
+                secret_key="sk_live_py_v3_empty_secret",
+                local_only=True,
+                trusted_geo_provider="cloudflare",
+                fallback_policy={
+                    "version": 1,
+                    "site_key": "pk_live_py_v3_empty",
+                    "hostname": "empty.example.com.au",
+                    "status": "active",
+                    "mode": "enforce",
+                    "route_strategy": "protect_listed",
+                    "gate_policy": "foreign_only",
+                    "allowed_physical_countries": [],
+                    "protected_routes": [
+                        {"pattern": "/a/*", "methods": [], "gate_policy": "foreign_only"},
+                        {"pattern": "/a/b/*", "methods": [], "gate_policy": "foreign_only"},
+                    ],
+                },
+            )
+        )
+        ctx_ep, resp_ep = empty_site_guard.evaluate(
+            method="GET",
+            path="/a/b/item",
+            query_string="",
+            scheme="https",
+            host="empty.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_ep)
+        self.assertIsNotNone(resp_ep)
+        assert resp_ep is not None
+        self.assertEqual(resp_ep[0], 403)
+        self.assertEqual(json.loads(resp_ep[2].decode("utf-8"))["error"], "physical_country_not_allowed")
+
+        empty_doc_guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_v3_empty_doc",
+                secret_key="sk_live_py_v3_empty_doc_secret",
+                local_only=True,
+                trusted_geo_provider="cloudflare",
+                fallback_policy={
+                    "version": 1,
+                    "site_key": "pk_live_py_v3_empty_doc",
+                    "hostname": "empty.example.com.au",
+                    "status": "active",
+                    "mode": "enforce",
+                    "route_strategy": "protect_listed",
+                    "gate_policy": "all_traffic",
+                    "allowed_countries": ["   "],
+                    "protected_routes": [
+                        {"pattern": "/doc/*", "methods": [], "gate_policy": "all_traffic"},
+                        {"pattern": "/doc/sub/*", "methods": [], "gate_policy": "all_traffic"},
+                    ],
+                },
+            )
+        )
+        au_doc_cookie = "__Host-23pass_session=" + empty_doc_guard._sign_cookie(
+            {
+                "sub": "usr_py_doc",
+                "aud": "empty.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "exp": 4102444800,
+            }
+        )
+        ctx_ed, resp_ed = empty_doc_guard.evaluate(
+            method="GET",
+            path="/doc/sub/page",
+            query_string="",
+            scheme="https",
+            host="empty.example.com.au",
+            headers={"Cookie": au_doc_cookie, "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_ed)
+        self.assertIsNotNone(resp_ed)
+        assert resp_ed is not None
+        self.assertEqual(resp_ed[0], 401)
+
+        # 2. MED-18: Overlapping protected routes with distinct email_policy_hash fail closed; identical deduplicate cleanly
+        hash_a = "a" * 64
+        hash_b = "b" * 64
+        email_guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_v3_email",
+                secret_key="sk_live_py_v3_email_secret",
+                local_only=True,
+                trusted_geo_provider="cloudflare",
+                fallback_policy={
+                    "version": 1,
+                    "site_key": "pk_live_py_v3_email",
+                    "hostname": "corp.example.com.au",
+                    "status": "active",
+                    "mode": "enforce",
+                    "route_strategy": "protect_listed",
+                    "gate_policy": "foreign_only",
+                    "protected_routes": [
+                        {"pattern": "/docs/*", "methods": [], "gate_policy": "foreign_only", "email_policy_hash": hash_a},
+                        {"pattern": "/docs/fin/*", "methods": [], "gate_policy": "foreign_only", "email_policy_hash": hash_b},
+                        {"pattern": "/docs/same/*", "methods": [], "gate_policy": "foreign_only", "email_policy_hash": hash_a},
+                    ],
+                },
+            )
+        )
+        cookie_a = "__Host-23pass_session=" + email_guard._sign_cookie(
+            {
+                "sub": "usr_em_a",
+                "aud": "corp.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "email_policy_hash": hash_a,
+                "exp": 4102444800,
+            }
+        )
+        cookie_b = "__Host-23pass_session=" + email_guard._sign_cookie(
+            {
+                "sub": "usr_em_b",
+                "aud": "corp.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "email_policy_hash": hash_b,
+                "exp": 4102444800,
+            }
+        )
+        for ck in (cookie_a, cookie_b, ""):
+            hdrs = {"CF-IPCountry": "AU", "Accept": "application/json"}
+            if ck:
+                hdrs["Cookie"] = ck
+            ctx_c, resp_c = email_guard.evaluate(
+                method="GET",
+                path="/docs/fin/report",
+                query_string="",
+                scheme="https",
+                host="corp.example.com.au",
+                headers=hdrs,
+            )
+            self.assertIsNone(ctx_c)
+            self.assertIsNotNone(resp_c)
+            assert resp_c is not None
+            self.assertEqual(resp_c[0], 401)
+
+        ctx_same, resp_same = email_guard.evaluate(
+            method="GET",
+            path="/docs/same/memo",
+            query_string="",
+            scheme="https",
+            host="corp.example.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "application/json", "Cookie": cookie_a},
+        )
+        self.assertIsNone(resp_same)
+        assert ctx_same is not None
+        self.assertTrue(ctx_same.verified)
+
+        # 3. MED-19: Missing or whitespace-only res.user_id on callback returns 403 missing_user_id (no NameError!)
+        for bad_uid in ("", "   "):
+            def _make_opener(uid_val: str):
+                def _opener(req, timeout=5.0):
+                    return _FakeResp(
+                        {
+                            "valid": True,
+                            "user_id": uid_val,
+                            "kyc_lane": "default_id_sms",
+                            "kyc_strength": "standard",
+                            "country": "AU",
+                        },
+                        status=200,
+                    )
+                return _opener
+
+            uid_guard = Pass23Guard(
+                Pass23Config(
+                    site_key="pk_live_py_v3_uid",
+                    secret_key="sk_live_py_v3_uid_secret",
+                    local_only=True,
+                    trusted_geo_provider="cloudflare",
+                    fallback_policy={
+                        "version": 1,
+                        "site_key": "pk_live_py_v3_uid",
+                        "hostname": "cb.example.com.au",
+                        "status": "active",
+                        "mode": "enforce",
+                        "route_strategy": "protect_all",
+                        "gate_policy": "all_traffic",
+                    },
+                ),
+                opener=_make_opener(bad_uid),
+            )
+            ctx_u, resp_u = uid_guard.evaluate(
+                method="POST",
+                path="/__23pass/callback",
+                query_string="",
+                scheme="https",
+                host="cb.example.com.au",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "Sec-Fetch-Site": "same-origin",
+                    "CF-IPCountry": "AU",
+                },
+                body_bytes=json.dumps({"pass_token": "tok_uid_test", "next": "/dashboard"}).encode("utf-8"),
+            )
+            self.assertIsNone(ctx_u)
+            self.assertIsNotNone(resp_u)
+            assert resp_u is not None
+            self.assertEqual(resp_u[0], 403)
+            self.assertEqual(json.loads(resp_u[2].decode("utf-8"))["code"], "missing_user_id")
+
+        # 4. LOW-13: ASGI raw_path (?query/#frag) and WSGI RAW_URI (absolute-form + #frag) strip host/?/# while preserving traversal
+        mw_cfg = Pass23Config(
+            site_key="pk_live_py_v3_mw",
+            secret_key="sk_live_py_v3_mw_secret",
+            local_only=True,
+            trusted_geo_provider="cloudflare",
+            fallback_policy={
+                "version": 1,
+                "site_key": "pk_live_py_v3_mw",
+                "hostname": "mw.example.com.au",
+                "status": "active",
+                "mode": "enforce",
+                "route_strategy": "protect_listed",
+                "protected_routes": [
+                    {"pattern": "/admin/exact", "methods": [], "gate_policy": "all_traffic", "unauth_action": "block_403"},
+                    {"pattern": "/admin/*", "methods": [], "gate_policy": "all_traffic", "unauth_action": "block_403"},
+                ],
+                "bypass_paths": ["/public/*"],
+            },
+        )
+        wsgi_statuses: list[str] = []
+
+        def _downstream_wsgi(environ, start_response):
+            start_response("200 OK", [])
+            return [b"ok"]
+
+        wsgi_mw = Pass23WSGIMiddleware(_downstream_wsgi, mw_cfg)
+        for path_info, raw_uri in (
+            ("/unmatched", "http://mw.example.com.au/%61dmin/exact?x=1#frag"),
+            ("/unmatched", "HTTPS://MW.EXAMPLE.COM.AU/%61dmin/exact#hash"),
+            ("/public/ok", "HTTPS://MW.EXAMPLE.COM.AU/admin/../public/ok#hash"),
+            ("/public/ok", "/admin/..;x/panel#frag"),
+        ):
+            wsgi_statuses.clear()
+            list(
+                wsgi_mw(
+                    {
+                        "REQUEST_METHOD": "GET",
+                        "PATH_INFO": path_info,
+                        "RAW_URI": raw_uri,
+                        "QUERY_STRING": "",
+                        "wsgi.url_scheme": "https",
+                        "HTTP_HOST": "mw.example.com.au",
+                        "HTTP_ACCEPT": "application/json",
+                        "HTTP_CF_IPCOUNTRY": "AU",
+                    },
+                    lambda status, headers, exc_info=None: wsgi_statuses.append(status),
+                )
+            )
+            self.assertEqual(wsgi_statuses[0], "403 Forbidden")
+
+        asgi_events: list[dict[str, Any]] = []
+
+        async def _downstream_asgi(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        asgi_mw = Pass23ASGIMiddleware(_downstream_asgi, mw_cfg)
+
+        async def _run_asgi(scope_path: str, raw_path_bytes: bytes) -> int:
+            asgi_events.clear()
+
+            async def _recv():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def _send(ev):
+                asgi_events.append(ev)
+
+            await asgi_mw(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "scheme": "https",
+                    "path": scope_path,
+                    "raw_path": raw_path_bytes,
+                    "query_string": b"",
+                    "headers": [
+                        (b"host", b"mw.example.com.au"),
+                        (b"accept", b"application/json"),
+                        (b"cf-ipcountry", b"AU"),
+                    ],
+                },
+                _recv,
+                _send,
+            )
+            return int(asgi_events[0]["status"])
+
+        self.assertEqual(asyncio.run(_run_asgi("/unmatched", b"/admin/exact?foo=1#frag")), 403)
+        self.assertEqual(asyncio.run(_run_asgi("/public/ok", b"/admin/../public/ok?a=1#frag")), 403)
+
 
 if __name__ == "__main__":
     unittest.main()

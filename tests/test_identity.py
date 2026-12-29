@@ -133,6 +133,28 @@ class TestPass23Identity(unittest.TestCase):
         self.assertFalse(stale_ok)
         self.assertEqual(stale_reason, "timestamp_out_of_tolerance")
 
+        # LOW-13: Reject non-64-hex v1 values and cap v1 signatures at 8
+        non_hex_ok, non_hex_reason = pass23.verify_webhook_signature(
+            raw_body, f"t={ts},v1=not-a-64-hex-signature", secret, now_unix_seconds=ts + 10
+        )
+        self.assertFalse(non_hex_ok)
+        self.assertEqual(non_hex_reason, "malformed_signature_header")
+
+        decoy = "0" * 64
+        nine_sigs = f"t={ts}," + ",".join([f"v1={decoy}"] * 8) + f",v1={sig_hex}"
+        capped_ok, capped_reason = pass23.verify_webhook_signature(
+            raw_body, nine_sigs, secret, now_unix_seconds=ts + 10
+        )
+        self.assertFalse(capped_ok)
+        self.assertEqual(capped_reason, "signature_mismatch")
+
+        eight_sigs = f"t={ts}," + ",".join([f"v1={decoy}"] * 7) + f",v1={sig_hex}"
+        within_cap_ok, within_cap_reason = pass23.verify_webhook_signature(
+            raw_body, eight_sigs, secret, now_unix_seconds=ts + 10
+        )
+        self.assertTrue(within_cap_ok)
+        self.assertIsNone(within_cap_reason)
+
     def test_identity_api_rejects_insecure_origin(self):
         with self.assertRaises(ValueError):
             pass23.create_identity_session(
