@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, Union
 
 DEFAULT_AUTH_ORIGIN = "https://auth.23pass.com"
 SDK_NAME = "pass23-python"
-SDK_VERSION = "2.5.0"
+SDK_VERSION = "2.6.0"
 SESSION_COOKIE_NAME = "__Host-23pass_session"
 DEV_SESSION_COOKIE_NAME = "23pass_session"
 CALLBACK_STATE_COOKIE_NAME = "__Host-23pass_cb_state"
@@ -36,7 +36,7 @@ _PROBE_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _PROBE_SIG_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 _PROBE_MAX_CLOCK_SKEW_SECONDS = 300
 _INTERACTIVE_SESSION_LANES = frozenset(
-    {"default_id_sms", "default_id_bank", "default_id_hardened", "lite_sms", "lite_bank", "strong_id_sms_bank"}
+    {"default_id_sms", "default_id_bank", "default_id_biometric", "lite_sms", "lite_bank", "strong_id_sms_bank"}
 )
 _BREAK_GLASS_SESSION_LANES = frozenset({"break_glass_id", "break_glass_unverified"})
 _LITE_SESSION_LANES = frozenset({"lite_sms", "lite_bank"})
@@ -154,6 +154,10 @@ def _find_missing_scopes(granted: List[str], required: List[str]) -> List[str]:
             ok = max_granted_age is not None and max_granted_age >= req_verified
         elif req_declared is not None:
             ok = max_declared_age is not None and max_declared_age >= req_declared
+        elif req == "au_human":
+            ok = ("au_human" in granted_set) or (
+                "verified_human" in granted_set and "country:AU" in granted_set
+            )
         else:
             ok = req in granted_set
         if not ok and req not in missing:
@@ -187,7 +191,8 @@ def _read_valid_iso_country(raw: Optional[str]) -> Optional[str]:
     if not raw:
         return None
     val = raw.strip().upper()
-    if len(val) == 2 and val.isascii() and val.isalpha():
+    # HIGH-06: Preserve Cloudflare Tor sentinel 'T1' so Tor replay triggers geo-jump revocation.
+    if val == "T1" or (len(val) == 2 and val.isascii() and val.isalpha()):
         return val
     return None
 
@@ -508,18 +513,28 @@ def _resolve_effective_scheme_and_host(
 
     trusted_host_applied = False
     if raw_fwd_host and _is_safe_host_header(raw_fwd_host):
-        if trust_forwarded_host:
-            if not is_policy_non_local or not _is_local_hostname(raw_fwd_host):
-                eff_host = raw_fwd_host
-                trusted_host_applied = True
-        elif policy_hostname:
-            norm_fwd = _normalize_hostname(raw_fwd_host)
+        norm_fwd = _normalize_hostname(raw_fwd_host)
+        matches_policy_or_subdomain = False
+        if policy_hostname:
             norm_policy = _normalize_hostname(policy_hostname)
             bare_fwd = norm_fwd[4:] if norm_fwd.startswith("www.") else norm_fwd
             bare_policy = norm_policy[4:] if norm_policy.startswith("www.") else norm_policy
-            if norm_fwd == norm_policy or bare_fwd == bare_policy:
+            matches_policy_or_subdomain = (
+                norm_fwd == norm_policy
+                or bare_fwd == bare_policy
+                or norm_fwd.endswith(f".{bare_policy}")
+            )
+        if trust_forwarded_host:
+            # MED-20: Even with trust_forwarded_host=True, reject spoofed X-Forwarded-Host values
+            # outside the site's registered policy hostname / subdomains (matching Node SDK).
+            if (not policy_hostname or matches_policy_or_subdomain) and (
+                not is_policy_non_local or not _is_local_hostname(raw_fwd_host)
+            ):
                 eff_host = raw_fwd_host
                 trusted_host_applied = True
+        elif policy_hostname and matches_policy_or_subdomain:
+            eff_host = raw_fwd_host
+            trusted_host_applied = True
 
     if raw_fwd_proto in ("https", "http"):
         if (
@@ -649,19 +664,6 @@ def _verify_callback_state_cookie(
 
 def _is_compact_jwt_syntax(token: str) -> bool:
     return bool(token) and len(token) <= 16_384 and bool(_COMPACT_JWT_RE.match(token))
-
-
-def _peek_unverified_jwt_lane(token: str) -> Optional[str]:
-    parts = (token or "").split(".")
-    if len(parts) != 3 or not parts[1]:
-        return None
-    try:
-        padded = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
-        parsed = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-        lane = parsed.get("kyc_lane") if isinstance(parsed, dict) else None
-        return lane if isinstance(lane, str) else None
-    except Exception:
-        return None
 
 
 def _is_html_browser_callback_nav(lower_headers: Dict[str, str]) -> bool:
@@ -801,7 +803,10 @@ class Pass23VerifyResult:
     kyc_verified: Optional[bool] = None
     kyc_lane: Optional[str] = None
     kyc_strength: Optional[str] = None
+    records_match_status: Optional[str] = None
     hardware_key_verified: Optional[bool] = None
+    email_verified: Optional[bool] = None
+    email_policy_hash: Optional[str] = None
     scopes: Optional[List[str]] = None
     session_max_age: Optional[int] = None
     allowed_routes: Optional[List[str]] = None
@@ -821,6 +826,7 @@ class Pass23RequestContext:
     route: str
     lane: Optional[str] = None
     strength: Optional[str] = None
+    records_match_status: Optional[str] = None
     hardware_key_verified: bool = False
     scopes: Optional[List[str]] = None
     user_id: Optional[str] = None
@@ -927,6 +933,24 @@ def _merge_protected_route_rules(
     policy_gate = "all_traffic" if policy.get("gate_policy") == "all_traffic" else "foreign_only"
     policy_strength = _normalize_strength(policy.get("min_identity_strength"), "standard")
     policy_hwk = bool(policy.get("require_hardware_key", False))
+    policy_biometric_only = bool(policy.get("biometric_only", False))
+    raw_policy_countries = policy.get("allowed_countries")
+    policy_countries = (
+        [str(c).strip().upper() for c in raw_policy_countries if isinstance(c, str) and c.strip()]
+        if isinstance(raw_policy_countries, list) and len(raw_policy_countries) > 0
+        else ["AU"]
+    )
+    raw_policy_physical = policy.get("allowed_physical_countries")
+    policy_physical_countries = (
+        [str(c).strip().upper() for c in raw_policy_physical if isinstance(c, str) and c.strip()]
+        if isinstance(raw_policy_physical, list) and len(raw_policy_physical) > 0
+        else ["*"]
+    )
+    policy_email_hash = (
+        str(policy.get("email_policy_hash")).strip()
+        if isinstance(policy.get("email_policy_hash"), str) and str(policy.get("email_policy_hash")).strip()
+        else None
+    )
     raw_policy_age = policy.get("min_age")
     policy_min_age = (
         int(raw_policy_age)
@@ -938,6 +962,10 @@ def _merge_protected_route_rules(
     merged_strength = "lite"
     merged_strength_rank = 0
     merged_hwk = False
+    merged_biometric_only = False
+    merged_countries: Optional[List[str]] = None
+    merged_physical_countries: Optional[List[str]] = None
+    merged_email_hash: Optional[str] = None
     merged_scopes: List[str] = []
     max_min_age: Optional[int] = None
     all_explicit_null_age = True
@@ -965,6 +993,49 @@ def _merge_protected_route_rules(
         )
         if eff_hwk:
             merged_hwk = True
+
+        eff_bio = (
+            bool(rule.get("biometric_only"))
+            if rule.get("biometric_only") is not None
+            else policy_biometric_only
+        )
+        if eff_bio:
+            merged_biometric_only = True
+
+        raw_r_countries = rule.get("allowed_countries")
+        eff_countries = (
+            [str(c).strip().upper() for c in raw_r_countries if isinstance(c, str) and c.strip()]
+            if isinstance(raw_r_countries, list)
+            else policy_countries
+        )
+        if merged_countries is None:
+            merged_countries = list(eff_countries)
+        elif "*" in merged_countries:
+            merged_countries = list(eff_countries)
+        elif "*" not in eff_countries:
+            # HIGH-09: Preserve empty intersection [] (fail-closed deny-all) instead of falling back to ["AU"].
+            merged_countries = [c for c in merged_countries if c in eff_countries]
+
+        raw_r_physical = rule.get("allowed_physical_countries")
+        eff_physical = (
+            [str(c).strip().upper() for c in raw_r_physical if isinstance(c, str) and c.strip()]
+            if isinstance(raw_r_physical, list)
+            else policy_physical_countries
+        )
+        if merged_physical_countries is None:
+            merged_physical_countries = list(eff_physical)
+        elif "*" in merged_physical_countries:
+            merged_physical_countries = list(eff_physical)
+        elif "*" not in eff_physical:
+            merged_physical_countries = [c for c in merged_physical_countries if c in eff_physical]
+
+        if "email_policy_hash" in rule:
+            r_eh = rule.get("email_policy_hash")
+            eff_eh = str(r_eh).strip() if isinstance(r_eh, str) and r_eh.strip() else None
+        else:
+            eff_eh = policy_email_hash
+        if eff_eh and not merged_email_hash:
+            merged_email_hash = eff_eh
 
         raw_scopes = rule.get("required_scopes")
         if isinstance(raw_scopes, list):
@@ -996,6 +1067,15 @@ def _merge_protected_route_rules(
     first["gate_policy"] = merged_gate
     first["min_identity_strength"] = merged_strength
     first["require_hardware_key"] = merged_hwk
+    first["biometric_only"] = merged_biometric_only
+    if merged_countries is not None:
+        first["allowed_countries"] = merged_countries
+    if merged_physical_countries is not None:
+        first["allowed_physical_countries"] = merged_physical_countries
+    if merged_email_hash is not None:
+        first["email_policy_hash"] = merged_email_hash
+    else:
+        first["email_policy_hash"] = None
     if merged_scopes:
         first["required_scopes"] = merged_scopes
     else:
@@ -1283,9 +1363,24 @@ def verify_token(
         kyc_verified=data.get("kyc_verified") if isinstance(data.get("kyc_verified"), bool) else None,
         kyc_lane=data.get("kyc_lane"),
         kyc_strength=data.get("kyc_strength"),
+        records_match_status=(
+            data.get("records_match_status")
+            if data.get("records_match_status") in ("none", "no_match", "close_match", "match")
+            else None
+        ),
         hardware_key_verified=(
             data.get("hardware_key_verified")
             if isinstance(data.get("hardware_key_verified"), bool)
+            else None
+        ),
+        email_verified=(
+            data.get("email_verified")
+            if isinstance(data.get("email_verified"), bool)
+            else None
+        ),
+        email_policy_hash=(
+            data.get("email_policy_hash").strip()
+            if isinstance(data.get("email_policy_hash"), str) and data.get("email_policy_hash").strip()
             else None
         ),
         scopes=clean_scopes,
@@ -1764,7 +1859,7 @@ class Pass23Guard:
                 if callable(close_fn):
                     close_fn()
             else:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with _SAFE_URL_OPENER.open(req, timeout=timeout) as resp:
                     resp.read(256)
         except Exception:
             # Strictly fail-silent: telemetry transport failures must never affect application traffic.
@@ -2165,6 +2260,21 @@ class Pass23Guard:
                 meta["skip"] = True
                 return None, _build_same_origin_callback_retry_response(token, next_path)
 
+            # Fail closed on missing callback state BEFORE calling /api/v1/verify for real JWT tokens
+            # so unauthenticated requests never prematurely consume a victim's single-use JTI.
+            if (
+                missing_required_state_cookie
+                and _is_compact_jwt_syntax(token)
+                and (_peek_unverified_jwt_lane(token) or "") not in _BREAK_GLASS_SESSION_LANES
+            ):
+                return None, _build_callback_state_error_response(
+                    code="missing_callback_state",
+                    error="Missing required callback state cookie (restart verification from the protected site)",
+                    next_path=next_path,
+                    expected_host=expected_host,
+                    is_html_browser=is_html_browser_nav,
+                )
+
             cb_client_ip_info = _resolve_trusted_client_ip(
                 lower_headers,
                 peer_ip,
@@ -2316,9 +2426,17 @@ class Pass23Guard:
             cb_is_au_vpn = cb_country == "AU" and cb_block_au_vpns and (
                 cb_edge_is_au_vpn or any(a in cb_au_vpn_asns for a in cb_asns)
             )
+            if not res.user_id:
+                return None, _build_callback_state_error_response(
+                    code="missing_user_id",
+                    error="Verification response did not contain a valid user identifier.",
+                    next_path=next_path,
+                    expected_host=expected_host,
+                    is_html_browser=is_html_browser,
+                )
             now_ts = int(time.time())
             cookie_payload: Dict[str, Any] = {
-                "sub": res.user_id or "verified",
+                "sub": res.user_id,
                 "aud": expected_host,
                 "country": res.country or "AU",
                 "lane": res.kyc_lane,
@@ -2329,6 +2447,10 @@ class Pass23Guard:
             }
             if res.hardware_key_verified is True:
                 cookie_payload["hwk"] = True
+            if res.records_match_status and res.kyc_lane != "break_glass_unverified":
+                cookie_payload["records_match_status"] = res.records_match_status
+            if res.email_policy_hash and res.kyc_lane != "break_glass_unverified":
+                cookie_payload["email_policy_hash"] = res.email_policy_hash
             if res.scopes and res.kyc_lane != "break_glass_unverified":
                 cookie_payload["scopes"] = list(res.scopes)
             if is_break_glass:
@@ -2446,6 +2568,50 @@ class Pass23Guard:
             if (matched_rule is not None and matched_rule.get("require_hardware_key") is not None)
             else bool(policy.get("require_hardware_key", False))
         )
+        raw_rule_countries = matched_rule.get("allowed_countries") if matched_rule is not None else None
+        raw_site_countries = policy.get("allowed_countries")
+        # HIGH-09: Honor explicit empty lists [] from disjoint overlapping rules as fail-closed deny-all.
+        if isinstance(raw_rule_countries, list):
+            effective_allowed_countries = [
+                str(c).strip().upper() for c in raw_rule_countries if isinstance(c, str) and c.strip()
+            ]
+        elif isinstance(raw_site_countries, list):
+            effective_allowed_countries = [
+                str(c).strip().upper() for c in raw_site_countries if isinstance(c, str) and c.strip()
+            ]
+        else:
+            effective_allowed_countries = ["AU"]
+
+        raw_rule_physical = (
+            matched_rule.get("allowed_physical_countries") if matched_rule is not None else None
+        )
+        raw_site_physical = policy.get("allowed_physical_countries")
+        if isinstance(raw_rule_physical, list):
+            effective_allowed_physical_countries = [
+                str(c).strip().upper() for c in raw_rule_physical if isinstance(c, str) and c.strip()
+            ]
+        elif isinstance(raw_site_physical, list) and len(raw_site_physical) > 0:
+            effective_allowed_physical_countries = [
+                str(c).strip().upper() for c in raw_site_physical if isinstance(c, str) and c.strip()
+            ] or ["*"]
+        else:
+            effective_allowed_physical_countries = ["*"]
+
+        if matched_rule is not None and "email_policy_hash" in matched_rule:
+            raw_eh = matched_rule.get("email_policy_hash")
+        else:
+            raw_eh = policy.get("email_policy_hash")
+        effective_email_policy_hash: Optional[str] = (
+            raw_eh.strip() if isinstance(raw_eh, str) and raw_eh.strip() else None
+        )
+        effective_biometric_only = (
+            bool(matched_rule.get("biometric_only"))
+            if (matched_rule is not None and matched_rule.get("biometric_only") is not None)
+            else bool(policy.get("biometric_only", False))
+        )
+        effective_required_strength = (
+            "standard" if (effective_biometric_only and required_strength == "lite") else required_strength
+        )
 
         # Authoritative Cloudflare-edge /api/v1/geo lookup (cached by /24 or /48 prefix)
         resolved_country = country
@@ -2457,6 +2623,7 @@ class Pass23Guard:
             and lower_headers.get("x-23pass-cf-au-vpn", "").strip() == "1"
         )
         geo_lookup_failed_closed = False
+        edge_geo_lookup_errored = False
         block_au_vpns = bool(policy.get("block_au_vpns", True))
         is_pinned_cdn = provider in ("cloudflare", "vercel", "cloudfront", "gcp")
         geo_lookup_enabled = (
@@ -2499,6 +2666,8 @@ class Pass23Guard:
             ):
                 resolved_country = "XX"
                 geo_lookup_failed_closed = True
+                if provider in ("edge", "auto"):
+                    edge_geo_lookup_errored = True
         if (
             provider == "auto"
             and not used_dev_geo
@@ -2526,6 +2695,43 @@ class Pass23Guard:
                     header_token = cand
 
         cookie_hdr = lower_headers.get("cookie", "")
+        if "*" not in effective_allowed_physical_countries:
+            phys_ok = (
+                not resolved_geo_conflict
+                and len(resolved_country) == 2
+                and resolved_country.isalpha()
+                and resolved_country != "XX"
+                and resolved_country in effective_allowed_physical_countries
+            )
+            if not phys_ok:
+                meta["reason"] = "foreign"
+                if policy.get("mode") == "monitor":
+                    return (
+                        Pass23RequestContext(
+                            False,
+                            "monitor_would_gate",
+                            resolved_country,
+                            effective_asn,
+                            route_label,
+                        ),
+                        None,
+                    )
+                return None, (
+                    403,
+                    [
+                        ("content-type", "application/json; charset=utf-8"),
+                        ("cache-control", "no-store"),
+                        ("x-23pass-block-reason", "physical_country_not_allowed"),
+                    ],
+                    json.dumps(
+                        {
+                            "error": "physical_country_not_allowed",
+                            "message": f"Physical location ({resolved_country}) is not permitted by this policy.",
+                            "allowed_physical_countries": effective_allowed_physical_countries,
+                            "country": resolved_country,
+                        }
+                    ).encode("utf-8"),
+                )
         cookies: Dict[str, str] = {}
         for part in cookie_hdr.split(";"):
             if "=" in part:
@@ -2578,13 +2784,21 @@ class Pass23Guard:
                         continue
                 bound_country = str(claims.get("session_country") or claims.get("country") or "AU")
                 bound_on_au_vpn = claims.get("session_au_vpn") is True
-                if resolved_geo_conflict:
+                # MED-19: Treat Tor ('T1') as a geo-jump when leaving/entering Tor, while
+                # allowing legitimate Tor-bound sessions to continue on Tor without looping.
+                if (
+                    resolved_geo_conflict
+                    or (bound_country != "XX" and edge_geo_lookup_errored)
+                    or (bound_country != "XX" and bound_country != "T1" and resolved_country == "T1")
+                    or (bound_country == "T1" and resolved_country not in ("XX", "T1"))
+                ):
                     jumped = True
                 elif bound_country == "AU":
                     jumped = (resolved_country not in ("XX", "AU")) or (not bound_on_au_vpn and is_au_vpn)
                 else:
                     jumped = (
                         bound_country != "XX"
+                        and bound_country != "T1"
                         and resolved_country != "XX"
                         and resolved_country != bound_country
                         and not (resolved_country == "AU" and not is_au_vpn)
@@ -2662,10 +2876,26 @@ class Pass23Guard:
                 claim_hwk = claims.get("hwk") is True
                 if required_hardware_key and not claim_hwk:
                     missing_hardware_key_from_session = True
+                claim_country = str(claims.get("country") or "AU").strip().upper()
+                country_satisfied = (
+                    "*" in effective_allowed_countries or claim_country in effective_allowed_countries
+                )
+                email_policy_satisfied = (
+                    not effective_email_policy_hash
+                    or claims.get("email_policy_hash") == effective_email_policy_hash
+                )
+                raw_rms = claims.get("records_match_status")
+                claim_rms = (
+                    str(raw_rms)
+                    if raw_rms in ("none", "no_match", "close_match", "match")
+                    else None
+                )
                 if (
                     not jumped
-                    and _satisfies_strength(claim_strength, required_strength)
+                    and _satisfies_strength(claim_strength, effective_required_strength)
                     and (not required_hardware_key or claim_hwk)
+                    and country_satisfied
+                    and email_policy_satisfied
                     and not missing_for_route
                 ):
                     return (
@@ -2677,6 +2907,7 @@ class Pass23Guard:
                             route=route_label,
                             lane=str(claims.get("lane", "default_id_sms")),
                             strength=claim_strength,
+                            records_match_status=claim_rms,
                             hardware_key_verified=claim_hwk,
                             scopes=claim_scopes if claim_scopes else None,
                             user_id=str(claims.get("sub", "")),
@@ -2688,6 +2919,7 @@ class Pass23Guard:
         if (
             gate_policy == "foreign_only"
             and not required_scopes
+            and not effective_email_policy_hash
             and not resolved_geo_conflict
             and resolved_country == "AU"
             and not is_au_vpn

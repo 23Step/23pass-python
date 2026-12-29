@@ -64,4 +64,4 @@ __all__ = [
     "verify_token",
     "verify_webhook_signature",
 ]
-__version__ = "2.5.0"
+__version__ = "2.6.0"
