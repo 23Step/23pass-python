@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.0 — 2026-12-29
+
+- **Separate Physical IP & Document Country Filters:** Added `allowed_physical_countries` across Site Guard policy/route evaluation and `pass23.identity`, cleanly separated from `allowed_countries` (document issuing countries), failing closed on explicit empty or disjoint intersections.
+- **23AML / DVS / Medicare & ImmiCard Readiness:** Added `require_medicare`, `max_id_age_days`, `dvs_consent`, `disclosed_claims_ttl_minutes`, `allow_biometric`, `biometric_only`, `allowed_countries`, `allowed_physical_countries`, and `email_filter` support in `create_identity_session()`.
+- **Biometric Standardization:** Standardized `default_id_biometric` and `allow_biometric` (replacing legacy `default_id_hardened` / `allow_id_only_hardened`).
+- **Security hardening (Internal Pentest #1 & #2):** Preserved Cloudflare Tor sentinel `'T1'` in geo-jump cookie binding, pinned `X-Forwarded-Host` against the site's registered policy hostname even when `trust_forwarded_host=True`, capped webhook `v1` signature parsing for dual-signed secret rotation, enforced missing `user_id` guards, and failed closed on missing callback state cookies before remote `/api/v1/verify` redemption.
+
 ## 2.5.0 — 2026-12-26
 
 - Added **23Pass Identity** `expected_pairwise_sub` subject lock, `expected_email`, `on_behalf_of` (Connected Customer Orgs), and `options.allow_returning_passkey` support.

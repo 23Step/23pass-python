@@ -1032,7 +1032,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIsNone(ctx_bad)
         self.assertIsNotNone(resp_bad)
         self.assertEqual(resp_bad[0], 403)
-        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.5.0")
+        self.assertEqual(seen_sdk_headers[0], "pass23-python/2.6.0")
 
         # Valid probe returns 200 with HMAC proof
         ctx_ok, resp_ok = guard.evaluate(
@@ -3027,7 +3027,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
                         "valid": True,
                         "user_id": "usr-py-brave",
                         "jti": f"jti-py-{verify_calls}",
-                        "kyc_lane": "default_id_hardened",
+                        "kyc_lane": "default_id_biometric",
                         "kyc_strength": "standard",
                         "country": "AU",
                     },
@@ -3061,7 +3061,7 @@ class Pass23PythonSdkTests(unittest.TestCase):
         self.assertIn("Max-Age=1800", state_set_cookie)
         state_cookie = state_set_cookie.split(";")[0]
 
-        payload_b64 = base64.urlsafe_b64encode(json.dumps({"kyc_lane": "default_id_hardened"}).encode("utf-8")).rstrip(b"=").decode("ascii")
+        payload_b64 = base64.urlsafe_b64encode(json.dumps({"kyc_lane": "default_id_biometric"}).encode("utf-8")).rstrip(b"=").decode("ascii")
         compact_jwt = f"eyJhbGciOiJFUzI1NiJ9.{payload_b64}.sig_value_012345"
 
         # 2. Cross-site HTML form POST missing state cookie -> 200 same-origin bounce WITHOUT calling /api/v1/verify
@@ -3122,6 +3122,509 @@ class Pass23PythonSdkTests(unittest.TestCase):
         )
         self.assertEqual(csrf_resp[0], 403)
         self.assertIn(b'href="/transfers"', csrf_resp[2])
+        # Pre-verify cb_state guard ensures the unauthenticated CSRF probe did NOT call /api/v1/verify
+        self.assertEqual(verify_calls, 1)
+
+    def test_security_parity_email_filter_countries_biometric_only_and_records_match(self) -> None:
+        """Verifies Python SDK parity with @23pass/node for email_policy_hash, allowed_countries, biometric_only, and records_match_status."""
+        policy = {
+            "hostname": "parity.23pass.com.au",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "gate_policy": "foreign_only",
+            "min_identity_strength": "lite",
+            "block_au_vpns": True,
+            "au_vpn_asns": [],
+            "bypass_paths": [],
+            "ip_allowlist": [],
+            "protected_routes": [
+                {
+                    "pattern": "/email-gated/*",
+                    "methods": ["GET"],
+                    "gate_policy": "foreign_only",
+                    "email_policy_hash": "efh_enterprise_abc123",
+                    "unauth_action": "json_401",
+                },
+                {
+                    "pattern": "/nz-au-only/*",
+                    "methods": ["GET"],
+                    "gate_policy": "all_traffic",
+                    "allowed_countries": ["AU", "NZ"],
+                    "unauth_action": "json_401",
+                },
+                {
+                    "pattern": "/bio-only/*",
+                    "methods": ["GET"],
+                    "gate_policy": "all_traffic",
+                    "min_identity_strength": "lite",
+                    "biometric_only": True,
+                    "unauth_action": "json_401",
+                },
+            ],
+        }
+
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_parity",
+                secret_key="sk_live_parity_secret",
+                local_only=True,
+                fallback_policy=policy,
+                trusted_geo_provider="cloudflare",
+                geo_lookup=False,
+            ),
+        )
+
+        # 1. Active Email Filter disables domestic AU fast-path
+        ctx_fast, resp_fast = guard.evaluate(
+            method="GET",
+            path="/email-gated/docs",
+            query_string="",
+            scheme="https",
+            host="parity.23pass.com.au",
+            headers={"CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNotNone(resp_fast)
+        self.assertEqual(resp_fast[0], 401)
+        self.assertIsNone(ctx_fast)
+
+        now = int(time.time())
+        wrong_email_cookie = guard._sign_cookie(
+            {
+                "sub": "u_email",
+                "aud": "parity.23pass.com.au",
+                "country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "token_use": "session",
+                "email_policy_hash": "efh_wrong_hash",
+                "records_match_status": "match",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        )
+        _, resp_wrong_email = guard.evaluate(
+            method="GET",
+            path="/email-gated/docs",
+            query_string="",
+            scheme="https",
+            host="parity.23pass.com.au",
+            headers={
+                "CF-IPCountry": "AU",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={wrong_email_cookie}",
+            },
+        )
+        self.assertIsNotNone(resp_wrong_email)
+        self.assertEqual(resp_wrong_email[0], 401)
+
+        ok_email_cookie = guard._sign_cookie(
+            {
+                "sub": "u_email",
+                "aud": "parity.23pass.com.au",
+                "country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "token_use": "session",
+                "email_policy_hash": "efh_enterprise_abc123",
+                "records_match_status": "match",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        )
+        ctx_ok_email, resp_ok_email = guard.evaluate(
+            method="GET",
+            path="/email-gated/docs",
+            query_string="",
+            scheme="https",
+            host="parity.23pass.com.au",
+            headers={
+                "CF-IPCountry": "AU",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={ok_email_cookie}",
+            },
+        )
+        self.assertIsNone(resp_ok_email)
+        self.assertIsNotNone(ctx_ok_email)
+        assert ctx_ok_email is not None
+        self.assertTrue(ctx_ok_email.verified)
+        self.assertEqual(ctx_ok_email.records_match_status, "match")
+
+        # 2. allowed_countries blocks US cookie on AU/NZ-only route, allows NZ cookie
+        us_cookie = guard._sign_cookie(
+            {
+                "sub": "u_us",
+                "aud": "parity.23pass.com.au",
+                "country": "US",
+                "lane": "default_id_biometric",
+                "strength": "standard",
+                "token_use": "session",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        )
+        _, resp_us = guard.evaluate(
+            method="GET",
+            path="/nz-au-only/apply",
+            query_string="",
+            scheme="https",
+            host="parity.23pass.com.au",
+            headers={
+                "CF-IPCountry": "US",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={us_cookie}",
+            },
+        )
+        self.assertIsNotNone(resp_us)
+        self.assertEqual(resp_us[0], 401)
+
+        nz_cookie = guard._sign_cookie(
+            {
+                "sub": "u_nz",
+                "aud": "parity.23pass.com.au",
+                "country": "NZ",
+                "lane": "default_id_biometric",
+                "strength": "standard",
+                "token_use": "session",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        )
+        ctx_nz, resp_nz = guard.evaluate(
+            method="GET",
+            path="/nz-au-only/apply",
+            query_string="",
+            scheme="https",
+            host="parity.23pass.com.au",
+            headers={
+                "CF-IPCountry": "NZ",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={nz_cookie}",
+            },
+        )
+        self.assertIsNone(resp_nz)
+        assert ctx_nz is not None
+        self.assertTrue(ctx_nz.verified)
+
+        # 3. biometric_only upgrades required strength from lite -> standard (blocking lite_sms)
+        lite_cookie = guard._sign_cookie(
+            {
+                "sub": "u_lite",
+                "aud": "parity.23pass.com.au",
+                "country": "AU",
+                "lane": "lite_sms",
+                "strength": "lite",
+                "token_use": "session",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        )
+        _, resp_lite = guard.evaluate(
+            method="GET",
+            path="/bio-only/vault",
+            query_string="",
+            scheme="https",
+            host="parity.23pass.com.au",
+            headers={
+                "CF-IPCountry": "AU",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={lite_cookie}",
+            },
+        )
+        self.assertIsNotNone(resp_lite)
+        self.assertEqual(resp_lite[0], 401)
+
+    def test_tor_t1_revokes_geo_bound_session_high_06(self) -> None:
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_tor_t1",
+            "hostname": "vault.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "protected_routes": [{"pattern": "/account/*", "gate_policy": "all_traffic"}],
+            "gate_policy": "all_traffic",
+            "min_identity_strength": "standard",
+            "block_au_vpns": True,
+            "auth_origin": "https://auth.23pass.com",
+        }
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_tor_t1",
+                secret_key="sk_live_py_tor_t1_secret_1234",
+                trusted_geo_provider="cloudflare",
+                local_only=True,
+                fallback_policy=policy,
+            )
+        )
+        now = int(time.time())
+        au_cookie = guard._sign_cookie(
+            {
+                "sub": "u_tor_check",
+                "aud": "vault.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "token_use": "session",
+                "iat": now - 30,
+                "exp": now + 3600,
+            }
+        )
+        ctx_au, resp_au = guard.evaluate(
+            method="GET",
+            path="/account/profile",
+            query_string="",
+            scheme="https",
+            host="vault.example.com.au",
+            headers={
+                "CF-IPCountry": "AU",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={au_cookie}",
+            },
+        )
+        self.assertIsNone(resp_au)
+        assert ctx_au is not None
+        self.assertTrue(ctx_au.verified)
+
+        # Replaying the exact same AU session cookie over Tor (CF-IPCountry: T1) MUST revoke (HIGH-06)
+        ctx_tor, resp_tor = guard.evaluate(
+            method="GET",
+            path="/account/profile",
+            query_string="",
+            scheme="https",
+            host="vault.example.com.au",
+            headers={
+                "CF-IPCountry": "T1",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={au_cookie}",
+            },
+        )
+        self.assertIsNone(ctx_tor)
+        self.assertIsNotNone(resp_tor)
+        assert resp_tor is not None
+        self.assertEqual(resp_tor[0], 401)
+
+    def test_allowed_physical_countries_enforcement_and_route_override(self) -> None:
+        policy = {
+            "version": 1,
+            "site_key": "pk_live_py_phys",
+            "hostname": "app.example.com.au",
+            "status": "active",
+            "mode": "enforce",
+            "route_strategy": "protect_listed",
+            "allowed_countries": ["AU"],
+            "allowed_physical_countries": ["AU"],
+            "protected_routes": [
+                {"pattern": "/au-only/*", "gate_policy": "all_traffic"},
+                {
+                    "pattern": "/anz/*",
+                    "gate_policy": "all_traffic",
+                    "allowed_physical_countries": ["AU", "NZ"],
+                },
+            ],
+            "gate_policy": "all_traffic",
+            "min_identity_strength": "standard",
+            "block_au_vpns": True,
+            "auth_origin": "https://auth.23pass.com",
+        }
+        guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_phys",
+                secret_key="sk_live_py_phys_secret_1234",
+                trusted_geo_provider="cloudflare",
+                local_only=True,
+                fallback_policy=policy,
+            )
+        )
+        now = int(time.time())
+        pl_cookie = guard._sign_cookie(
+            {
+                "sub": "u_au_traveller",
+                "aud": "app.example.com.au",
+                "country": "AU",
+                "session_country": "PL",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "token_use": "session",
+                "iat": now - 30,
+                "exp": now + 3600,
+            }
+        )
+        nz_cookie = guard._sign_cookie(
+            {
+                "sub": "u_au_in_nz",
+                "aud": "app.example.com.au",
+                "country": "AU",
+                "session_country": "NZ",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "token_use": "session",
+                "iat": now - 30,
+                "exp": now + 3600,
+            }
+        )
+
+        # PL blocked with 403 physical_country_not_allowed on AU-only route
+        ctx_pl, resp_pl = guard.evaluate(
+            method="GET",
+            path="/au-only/settings",
+            query_string="",
+            scheme="https",
+            host="app.example.com.au",
+            headers={
+                "CF-IPCountry": "PL",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={pl_cookie}",
+            },
+        )
+        self.assertIsNone(ctx_pl)
+        self.assertIsNotNone(resp_pl)
+        assert resp_pl is not None
+        self.assertEqual(resp_pl[0], 403)
+        self.assertIn(b"physical_country_not_allowed", resp_pl[2])
+
+        # NZ allowed on /anz/* route override, blocked on /au-only/*
+        ctx_nz_ok, resp_nz_ok = guard.evaluate(
+            method="GET",
+            path="/anz/portal",
+            query_string="",
+            scheme="https",
+            host="app.example.com.au",
+            headers={
+                "CF-IPCountry": "NZ",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={nz_cookie}",
+            },
+        )
+        self.assertIsNone(resp_nz_ok)
+        assert ctx_nz_ok is not None
+        self.assertTrue(ctx_nz_ok.verified)
+
+        ctx_nz_block, resp_nz_block = guard.evaluate(
+            method="GET",
+            path="/au-only/settings",
+            query_string="",
+            scheme="https",
+            host="app.example.com.au",
+            headers={
+                "CF-IPCountry": "NZ",
+                "Accept": "application/json",
+                "Cookie": f"__Host-23pass_session={nz_cookie}",
+            },
+        )
+        self.assertIsNone(ctx_nz_block)
+        self.assertIsNotNone(resp_nz_block)
+        assert resp_nz_block is not None
+        self.assertEqual(resp_nz_block[0], 403)
+
+    def test_internal_pentest_v2_disjoint_countries_tor_t1_forwarded_host_and_missing_sub(self) -> None:
+        """HIGH-09, MED-19, MED-20, LOW-10: disjoint allowed_countries=[], Tor T1 session_country, pinned X-Forwarded-Host, and safe missing_user_id callback."""
+        # HIGH-09: Disjoint allowed_countries rules intersect to [] (deny-all), not ['AU']
+        disjoint_guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_disjoint_v2",
+                secret_key="sk_live_py_disjoint_v2_secret",
+                local_only=True,
+                fallback_policy={
+                    "version": 1,
+                    "site_key": "pk_live_py_disjoint_v2",
+                    "hostname": "disjoint.example.com.au",
+                    "status": "active",
+                    "mode": "enforce",
+                    "route_strategy": "protect_listed",
+                    "gate_policy": "all_traffic",
+                    "allowed_countries": ["AU", "NZ"],
+                    "protected_routes": [
+                        {"pattern": "/secure/*", "methods": [], "gate_policy": "all_traffic", "allowed_countries": ["AU"]},
+                        {"pattern": "/secure/vip/*", "methods": [], "gate_policy": "all_traffic", "allowed_countries": ["NZ"]},
+                    ],
+                },
+            )
+        )
+        au_cookie = "__Host-23pass_session=" + disjoint_guard._sign_cookie(
+            {
+                "sub": "usr_py_au_disjoint",
+                "aud": "disjoint.example.com.au",
+                "country": "AU",
+                "session_country": "AU",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "exp": 4102444800,
+            }
+        )
+        ctx_d, resp_d = disjoint_guard.evaluate(
+            method="GET",
+            path="/secure/vip/panel",
+            query_string="",
+            scheme="https",
+            host="disjoint.example.com.au",
+            headers={"Cookie": au_cookie, "CF-IPCountry": "AU", "Accept": "application/json"},
+        )
+        self.assertIsNone(ctx_d)
+        self.assertIsNotNone(resp_d)
+        assert resp_d is not None
+        self.assertEqual(resp_d[0], 401)
+
+        # MED-19: Tor T1 session_country does not trigger an infinite geo-jump redirect loop
+        tor_guard = Pass23Guard(
+            Pass23Config(
+                site_key="pk_live_py_tor_v2",
+                secret_key="sk_live_py_tor_v2_secret",
+                local_only=True,
+                trusted_geo_provider="cloudflare",
+                fallback_policy={
+                    "version": 1,
+                    "site_key": "pk_live_py_tor_v2",
+                    "hostname": "tor.example.com.au",
+                    "status": "active",
+                    "mode": "enforce",
+                    "route_strategy": "protect_all",
+                    "gate_policy": "all_traffic",
+                    "allowed_countries": ["*"],
+                },
+            )
+        )
+        t1_cookie = "__Host-23pass_session=" + tor_guard._sign_cookie(
+            {
+                "sub": "usr_py_tor",
+                "aud": "tor.example.com.au",
+                "country": "AU",
+                "session_country": "T1",
+                "lane": "default_id_sms",
+                "strength": "standard",
+                "exp": 4102444800,
+            }
+        )
+        ctx_t1, resp_t1 = tor_guard.evaluate(
+            method="GET",
+            path="/portal",
+            query_string="",
+            scheme="https",
+            host="tor.example.com.au",
+            headers={"Cookie": t1_cookie, "CF-IPCountry": "T1", "Accept": "text/html"},
+        )
+        self.assertIsNone(resp_t1)
+        assert ctx_t1 is not None
+        self.assertTrue(ctx_t1.verified)
+
+        # MED-20: Spoofed X-Forwarded-Host is rejected in favor of pinned policy hostname
+        _, resp_spoof = tor_guard.evaluate(
+            method="GET",
+            path="/portal",
+            query_string="",
+            scheme="https",
+            host="tor.example.com.au",
+            headers={
+                "X-Forwarded-Host": "evil.attacker.example",
+                "CF-IPCountry": "AU",
+                "Accept": "text/html",
+            },
+        )
+        self.assertIsNotNone(resp_spoof)
+        assert resp_spoof is not None
+        loc = dict(resp_spoof[1]).get("location", "")
+        self.assertNotIn("evil.attacker.example", loc)
+        self.assertIn("tor.example.com.au", loc)
 
 
 if __name__ == "__main__":

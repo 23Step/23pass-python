@@ -49,19 +49,39 @@ class TestPass23Identity(unittest.TestCase):
                 secret_key="sk_live_py_123456",
                 type="document_selfie",
                 min_age=18,
+                require_medicare=True,
+                max_id_age_days=180,
+                dvs_consent={
+                    "version": "2026-01",
+                    "recipient_name": "23AML Pty Ltd",
+                    "purpose": "AUSTRAC Tranche 2 DVS verification",
+                },
+                disclosed_claims_ttl_minutes=30,
                 expected_pairwise_sub="p23id_0123456789abcdef0123456789ab",
                 return_url="https://app.example.com.au/done",
+                allowed_physical_countries=["au", "nz"],
                 options={"allow_returning_passkey": True},
             )
             self.assertEqual(created["id"], "ids_py_01")
             self.assertEqual(captured[0]["method"], "POST")
             self.assertEqual(captured[0]["auth"], "Bearer sk_live_py_123456")
+            self.assertEqual(captured[0]["body"]["require_medicare"], True)
+            self.assertEqual(captured[0]["body"]["max_id_age_days"], 180)
+            self.assertEqual(
+                captured[0]["body"]["dvs_consent"]["recipient_name"], "23AML Pty Ltd"
+            )
+            self.assertEqual(captured[0]["body"]["disclosed_claims_ttl_minutes"], 30)
             self.assertEqual(
                 captured[0]["body"]["expected_pairwise_sub"],
                 "p23id_0123456789abcdef0123456789ab",
             )
             self.assertEqual(
-                captured[0]["body"]["options"], {"allow_returning_passkey": True}
+                captured[0]["body"]["allowed_physical_countries"],
+                ["au", "nz"],
+            )
+            self.assertEqual(
+                captured[0]["body"]["options"],
+                {"allow_returning_passkey": True},
             )
 
             fetched = pass23.get_identity_session(

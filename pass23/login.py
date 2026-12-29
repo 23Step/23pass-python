@@ -502,7 +502,13 @@ def verify_login_id_token(
         raise ValueError(f"23Pass Login JWKS contains no matching signing key for kid={kid_str!r}")
 
     if not any(_verify_rs256_jwk(signing_input, sig_bytes, k) for k in candidates):
-        raise ValueError("23Pass Login id_token RS256 signature verification failed")
+        if jwks is None:
+            keys = _fetch_login_jwks(issuer, force_refresh=True, timeout_seconds=timeout_seconds, http_get=http_get)
+            candidates = _select_candidates(keys)
+            if not any(_verify_rs256_jwk(signing_input, sig_bytes, k) for k in candidates):
+                raise ValueError("23Pass Login id_token RS256 signature verification failed")
+        else:
+            raise ValueError("23Pass Login id_token RS256 signature verification failed")
 
     return _validate_id_token_claims(
         id_token,

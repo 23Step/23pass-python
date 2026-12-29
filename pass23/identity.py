@@ -74,6 +74,15 @@ def create_identity_session(
     type: str = "document_selfie",
     required_strength: Optional[str] = None,
     require_hardware_key: Optional[bool] = None,
+    require_medicare: Optional[bool] = None,
+    max_id_age_days: Optional[int] = None,
+    dvs_consent: Optional[Dict[str, Any]] = None,
+    disclosed_claims_ttl_minutes: Optional[int] = None,
+    allow_biometric: Optional[bool] = None,
+    biometric_only: Optional[bool] = None,
+    allowed_countries: Optional[List[str]] = None,
+    allowed_physical_countries: Optional[List[str]] = None,
+    email_filter: Optional[Dict[str, Any]] = None,
     min_age: Optional[int] = None,
     required_scopes: Optional[List[str]] = None,
     expected_full_name: Optional[str] = None,
@@ -85,6 +94,7 @@ def create_identity_session(
     expected_email: Optional[str] = None,
     expected_pairwise_sub: Optional[str] = None,
     on_behalf_of: Optional[str] = None,
+    max_verification_tier: Optional[str] = None,
     return_url: Optional[str] = None,
     webhook_url: Optional[str] = None,
     client_reference_id: Optional[str] = None,
@@ -100,6 +110,24 @@ def create_identity_session(
         payload["required_strength"] = required_strength
     if require_hardware_key is not None:
         payload["require_hardware_key"] = require_hardware_key
+    if require_medicare is not None:
+        payload["require_medicare"] = require_medicare
+    if max_id_age_days is not None:
+        payload["max_id_age_days"] = max_id_age_days
+    if dvs_consent:
+        payload["dvs_consent"] = dvs_consent
+    if disclosed_claims_ttl_minutes is not None:
+        payload["disclosed_claims_ttl_minutes"] = disclosed_claims_ttl_minutes
+    if allow_biometric is not None:
+        payload["allow_biometric"] = allow_biometric
+    if biometric_only is not None:
+        payload["biometric_only"] = biometric_only
+    if allowed_countries:
+        payload["allowed_countries"] = allowed_countries
+    if allowed_physical_countries:
+        payload["allowed_physical_countries"] = allowed_physical_countries
+    if email_filter:
+        payload["email_filter"] = email_filter
     if min_age is not None:
         payload["min_age"] = min_age
     if required_scopes:
@@ -122,6 +150,8 @@ def create_identity_session(
         payload["expected_pairwise_sub"] = expected_pairwise_sub
     if on_behalf_of:
         payload["on_behalf_of"] = on_behalf_of
+    if max_verification_tier:
+        payload["max_verification_tier"] = max_verification_tier
     if return_url:
         payload["return_url"] = return_url
     if webhook_url:
