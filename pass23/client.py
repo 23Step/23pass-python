@@ -6,6 +6,7 @@ import hmac
 import html as _html
 import ipaddress
 import json
+import math
 import posixpath
 import random
 import re
@@ -17,7 +18,13 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, Union
+
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+except ImportError:
+    _AESGCM = None
 
 DEFAULT_AUTH_ORIGIN = "https://auth.23pass.com"
 SDK_NAME = "pass23-python"
@@ -29,6 +36,15 @@ DEV_CALLBACK_STATE_COOKIE_NAME = "23pass_cb_state"
 CALLBACK_STATE_TTL_SECONDS = 1800
 CALLBACK_PATH = "/__23pass/callback"
 _COMPACT_JWT_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+_CB_STATE_HASH_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+_ALLOWED_OVERRIDE_HTTP_METHODS = frozenset(
+    {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+)
+_METHOD_OVERRIDE_HEADERS = (
+    "x-http-method-override",
+    "x-method-override",
+    "x-http-method",
+)
 DEFAULT_ACTION_SESSION_TTL_SECONDS = 900  # 15-minute step-up window when session_ttl_days = 0
 MIN_ACTION_SESSION_TTL_SECONDS = 60
 MAX_ACTION_SESSION_TTL_SECONDS = 3600
@@ -43,6 +59,78 @@ _LITE_SESSION_LANES = frozenset({"lite_sms", "lite_bank"})
 _KYC_STRENGTH_RANK: Dict[str, int] = {"lite": 1, "standard": 2, "strong": 3}
 _AGE_SCOPE_RE = re.compile(r"^age:([1-9]\d{0,2})\+$")
 _DECLARED_AGE_SCOPE_RE = re.compile(r"^age_declared:([1-9]\d{0,2})\+$")
+
+# #503: Edge TCP RTT & PoP colo stealth-VPN / residential-proxy latency heuristics (matching @23pass/node)
+AU_CLOUDFLARE_COLOS: FrozenSet[str] = frozenset(
+    {"SYD", "MEL", "BNE", "PER", "ADL", "CBR", "HBA", "DRW", "OOL", "CNS"}
+)
+TRANS_TASMAN_CLOUDFLARE_COLOS: FrozenSet[str] = frozenset({"AKL", "CHC"})
+AU_GEO_SATELLITE_ASNS: FrozenSet[int] = frozenset(
+    {38285, 132839, 23974, 133480, 131199, 135262}
+)
+AU_EDGE_TCP_RTT_ELEVATED_MS = 90
+AU_EDGE_TCP_RTT_HIGH_MS = 140
+
+
+def _parse_bounded_rtt_ms(raw: Any) -> Optional[int]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        num = float(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            num = float(s)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(num) or num < 0 or num > 60_000:
+        return None
+    return int(round(num))
+
+
+def _normalize_edge_colo(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    upper = raw.strip().upper()
+    return upper if (len(upper) == 3 and upper.isascii() and upper.isalpha()) else None
+
+
+def evaluate_edge_latency_anomaly(
+    *,
+    country: str,
+    asn: Optional[int],
+    edge_tcp_rtt_ms: Optional[int],
+    edge_colo: Optional[str],
+) -> Tuple[str, bool]:
+    """Classify Cloudflare edge TCP RTT & PoP colo anomalies for AU stealth-VPN detection (#503)."""
+    is_au = country == "AU"
+    is_geo_sat = asn is not None and asn in AU_GEO_SATELLITE_ASNS
+    anomaly = "none"
+
+    if is_au:
+        if edge_colo and edge_colo not in AU_CLOUDFLARE_COLOS:
+            anomaly = "elevated" if edge_colo in TRANS_TASMAN_CLOUDFLARE_COLOS else "non_au_colo"
+        if not is_geo_sat and edge_tcp_rtt_ms is not None:
+            if edge_tcp_rtt_ms >= AU_EDGE_TCP_RTT_HIGH_MS:
+                if anomaly != "non_au_colo":
+                    anomaly = "high_for_au"
+            elif edge_tcp_rtt_ms >= AU_EDGE_TCP_RTT_ELEVATED_MS and anomaly == "none":
+                anomaly = "elevated"
+    elif (
+        edge_colo
+        and edge_tcp_rtt_ms is not None
+        and edge_tcp_rtt_ms >= AU_EDGE_TCP_RTT_HIGH_MS
+    ):
+        anomaly = "elevated"
+
+    suspected_stealth_vpn = (
+        is_au and not is_geo_sat and anomaly in ("non_au_colo", "high_for_au")
+    )
+    return anomaly, suspected_stealth_vpn
 
 
 def _parse_age_scope(raw: Any) -> Optional[int]:
@@ -154,6 +242,10 @@ def _find_missing_scopes(granted: List[str], required: List[str]) -> List[str]:
             ok = max_granted_age is not None and max_granted_age >= req_verified
         elif req_declared is not None:
             ok = max_declared_age is not None and max_declared_age >= req_declared
+        elif req == "verified_human":
+            ok = ("verified_human" in granted_set) or ("au_human" in granted_set)
+        elif req == "country:AU":
+            ok = ("country:AU" in granted_set) or ("au_human" in granted_set)
         elif req == "au_human":
             ok = ("au_human" in granted_set) or (
                 "verified_human" in granted_set and "country:AU" in granted_set
@@ -212,7 +304,8 @@ def _extract_client_geo(
     lower_headers: Dict[str, str],
     allow_dev_headers: bool,
     trusted_geo_provider: str = "auto",
-) -> Tuple[str, List[int], bool, bool]:
+    trust_23pass_worker_headers: bool = False,
+) -> Tuple[str, List[int], bool, bool, Optional[int], Optional[str]]:
     provider = (trusted_geo_provider or "auto").strip().lower()
     dev_country = _read_valid_iso_country(lower_headers.get("x-23pass-dev-country")) if allow_dev_headers else None
 
@@ -224,7 +317,11 @@ def _extract_client_geo(
         country = "XX"
     else:
         if provider == "cloudflare":
-            country_headers = ("cf-ipcountry", "x-23pass-cf-country")
+            country_headers: Tuple[str, ...] = (
+                ("cf-ipcountry", "x-23pass-cf-country")
+                if trust_23pass_worker_headers
+                else ("cf-ipcountry",)
+            )
         elif provider == "vercel":
             country_headers = ("x-vercel-ip-country",)
         elif provider == "cloudfront":
@@ -233,12 +330,22 @@ def _extract_client_geo(
             country_headers = ("x-client-geo-country", "x-appengine-country")
         else:
             country_headers = (
-                "cf-ipcountry",
-                "x-23pass-cf-country",
-                "x-vercel-ip-country",
-                "cloudfront-viewer-country",
-                "x-client-geo-country",
-                "x-appengine-country",
+                (
+                    "cf-ipcountry",
+                    "x-23pass-cf-country",
+                    "x-vercel-ip-country",
+                    "cloudfront-viewer-country",
+                    "x-client-geo-country",
+                    "x-appengine-country",
+                )
+                if trust_23pass_worker_headers
+                else (
+                    "cf-ipcountry",
+                    "x-vercel-ip-country",
+                    "cloudfront-viewer-country",
+                    "x-client-geo-country",
+                    "x-appengine-country",
+                )
             )
         distinct: List[str] = []
         for hdr in country_headers:
@@ -260,18 +367,48 @@ def _extract_client_geo(
         pass
     else:
         if provider == "cloudflare":
-            asn_headers: Tuple[str, ...] = ("x-23pass-cf-asn",)
+            # MED-04: Standard orange-cloud Cloudflare passes client-supplied X-23Pass-CF-ASN straight through;
+            # only trust it when explicitly deployed behind an authenticated 23Pass Worker hop.
+            asn_headers: Tuple[str, ...] = ("x-23pass-cf-asn",) if trust_23pass_worker_headers else ()
         elif provider in ("vercel", "cloudfront", "gcp"):
             asn_headers = ("x-client-asn",)
         else:
-            asn_headers = ("x-23pass-cf-asn", "x-client-asn")
+            asn_headers = (
+                ("x-23pass-cf-asn", "x-client-asn")
+                if trust_23pass_worker_headers
+                else ("x-client-asn",)
+            )
         for hdr in asn_headers:
             parsed = _parse_positive_int(lower_headers.get(hdr))
             if parsed is not None and parsed not in asns:
                 asns.append(parsed)
 
+    dev_tcp_rtt = (
+        _parse_bounded_rtt_ms(lower_headers.get("x-23pass-dev-tcp-rtt"))
+        if allow_dev_headers
+        else None
+    )
+    cf_tcp_rtt = (
+        _parse_bounded_rtt_ms(lower_headers.get("x-23pass-cf-tcp-rtt"))
+        if (trust_23pass_worker_headers and provider in ("cloudflare", "auto"))
+        else None
+    )
+    edge_tcp_rtt_ms = dev_tcp_rtt if dev_tcp_rtt is not None else cf_tcp_rtt
+
+    dev_colo = (
+        _normalize_edge_colo(lower_headers.get("x-23pass-dev-colo"))
+        if allow_dev_headers
+        else None
+    )
+    cf_colo = (
+        _normalize_edge_colo(lower_headers.get("x-23pass-cf-colo"))
+        if (trust_23pass_worker_headers and provider in ("cloudflare", "auto"))
+        else None
+    )
+    edge_colo = dev_colo if dev_colo is not None else cf_colo
+
     used_dev = bool(dev_country or dev_asn is not None)
-    return country, asns, geo_conflict, used_dev
+    return country, asns, geo_conflict, used_dev, edge_tcp_rtt_ms, edge_colo
 
 
 _PRIVATE_V4_NETS = (
@@ -327,19 +464,25 @@ def _normalize_ip_to_geo_prefix(raw: Optional[str]) -> Optional[Tuple[str, str, 
     return str(addr), f"{h0:x}:{h1:x}:{h2:x}::/48", is_priv
 
 
-def _pick_rightmost_public_from_chain(header_val: Optional[str]) -> Optional[Tuple[str, str, bool]]:
+def _pick_trusted_hop_from_chain(
+    header_val: Optional[str],
+    trusted_proxy_hops: int = 1,
+) -> Optional[Tuple[str, str, bool]]:
     if not header_val:
         return None
-    fallback: Optional[Tuple[str, str, bool]] = None
-    for part in reversed(header_val.split(",")):
-        parsed = _normalize_ip_to_geo_prefix(part)
-        if parsed is None:
-            continue
-        if not parsed[2]:
-            return parsed
-        if fallback is None:
-            fallback = parsed
-    return fallback
+    parts = [p.strip() for p in header_val.split(",") if p.strip()]
+    if not parts:
+        return None
+    hops = max(1, min(10, int(trusted_proxy_hops))) if isinstance(trusted_proxy_hops, int) else 1
+    target_idx = max(0, len(parts) - hops)
+    return _normalize_ip_to_geo_prefix(parts[target_idx])
+
+
+def _pick_rightmost_public_from_chain(
+    header_val: Optional[str],
+    trusted_proxy_hops: int = 1,
+) -> Optional[Tuple[str, str, bool]]:
+    return _pick_trusted_hop_from_chain(header_val, trusted_proxy_hops)
 
 
 def _resolve_trusted_client_ip(
@@ -347,6 +490,7 @@ def _resolve_trusted_client_ip(
     peer_ip: Optional[str],
     trusted_geo_provider: str,
     trust_forwarded_without_peer_ip: bool = False,
+    trusted_proxy_hops: int = 1,
 ) -> Optional[Tuple[str, str, bool]]:
     provider = (trusted_geo_provider or "auto").strip().lower()
     parsed_peer = _normalize_ip_to_geo_prefix(peer_ip)
@@ -356,25 +500,26 @@ def _resolve_trusted_client_ip(
             _normalize_ip_to_geo_prefix(lower_headers.get("cf-connecting-ip"))
             or parsed_peer
             or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
-            or _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
+            or _pick_trusted_hop_from_chain(lower_headers.get("x-forwarded-for"), trusted_proxy_hops)
         )
     if provider == "vercel":
         return (
-            _pick_rightmost_public_from_chain(lower_headers.get("x-vercel-forwarded-for"))
+            _pick_trusted_hop_from_chain(lower_headers.get("x-vercel-forwarded-for"), trusted_proxy_hops)
             or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
-            or _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
+            or _pick_trusted_hop_from_chain(lower_headers.get("x-forwarded-for"), trusted_proxy_hops)
             or parsed_peer
         )
     if provider == "cloudfront":
         return (
             _normalize_ip_to_geo_prefix(lower_headers.get("cloudfront-viewer-address"))
-            or _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
+            or _pick_trusted_hop_from_chain(lower_headers.get("x-forwarded-for"), trusted_proxy_hops)
             or parsed_peer
         )
     if provider == "gcp":
+        # P17-MED-09: GCP External HTTP(S) LB and Cloud Run set X-Forwarded-For and do NOT
+        # strip client-supplied X-Real-IP — never fall back to X-Real-IP on GCP.
         return (
-            _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
-            or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
+            _pick_trusted_hop_from_chain(lower_headers.get("x-forwarded-for"), trusted_proxy_hops)
             or parsed_peer
         )
 
@@ -382,21 +527,23 @@ def _resolve_trusted_client_ip(
     if parsed_peer is not None:
         if not parsed_peer[2]:
             return parsed_peer
-        xff = _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
-        if xff is not None and not xff[2]:
-            return xff
+        # P17-MED-09: If X-Forwarded-For is present and non-empty, fail closed to `parsed_peer`
+        # when the target hop fails to parse rather than falling back to spoofable X-Real-IP.
+        raw_xff = lower_headers.get("x-forwarded-for") or ""
+        if raw_xff.strip():
+            return _pick_trusted_hop_from_chain(raw_xff, trusted_proxy_hops) or parsed_peer
         real_ip = _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
-        if real_ip is not None and not real_ip[2]:
+        if real_ip is not None:
             return real_ip
         return parsed_peer
 
     # Fail closed on unpinned origins when no socket peer_ip is available unless explicitly opted in.
     if not trust_forwarded_without_peer_ip:
         return None
-    return (
-        _pick_rightmost_public_from_chain(lower_headers.get("x-forwarded-for"))
-        or _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
-    )
+    raw_xff = lower_headers.get("x-forwarded-for") or ""
+    if raw_xff.strip():
+        return _pick_trusted_hop_from_chain(raw_xff, trusted_proxy_hops)
+    return _normalize_ip_to_geo_prefix(lower_headers.get("x-real-ip"))
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -408,15 +555,39 @@ _SAFE_URL_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 
 def _validate_outbound_origin(raw_origin: str) -> str:
-    cleaned = (raw_origin or "").strip().rstrip("/")
+    # P15-LOW-05: Canonical bare-origin validation (parity with WordPress P14-LOW-08).
+    # Reject control/whitespace chars, backslashes, userinfo (`@`), non-root paths,
+    # query strings, fragments, and invalid ports, then reconstruct `scheme://host[:port]`.
+    if not isinstance(raw_origin, str):
+        raise ValueError(f"Unsafe 23Pass origin URL (https:// required): {raw_origin!r}")
+    cleaned = raw_origin.strip()
+    if not cleaned:
+        raise ValueError(f"Unsafe 23Pass origin URL (https:// required): {raw_origin!r}")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"Unsafe 23Pass origin URL (control/whitespace disallowed): {raw_origin!r}")
+    if any(bad in cleaned for bad in ("\\", "?", "#", "@")):
+        raise ValueError(f"Unsafe 23Pass origin URL (must be bare origin): {raw_origin!r}")
     parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
+    if not host or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Unsafe 23Pass origin URL (invalid host/userinfo): {raw_origin!r}")
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(f"Unsafe 23Pass origin URL (path/query/fragment disallowed): {raw_origin!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Unsafe 23Pass origin URL (invalid port): {raw_origin!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Unsafe 23Pass origin URL (invalid port): {raw_origin!r}")
     is_local = host in ("localhost", "127.0.0.1", "::1")
-    if parsed.scheme == "https" and host and not parsed.username and not parsed.password:
-        return cleaned
-    if parsed.scheme == "http" and is_local and not parsed.username and not parsed.password:
-        return cleaned
-    raise ValueError(f"Unsafe 23Pass origin URL (https:// required): {raw_origin!r}")
+    if scheme != "https" and not (scheme == "http" and is_local):
+        raise ValueError(f"Unsafe 23Pass origin URL (https:// required): {raw_origin!r}")
+    formatted_host = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port != default_port:
+        return f"{scheme}://{formatted_host}:{port}"
+    return f"{scheme}://{formatted_host}"
 
 
 def _hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
@@ -447,7 +618,10 @@ def _sanitize_next_path(raw_next: Any) -> str:
     return trimmed
 
 
-_UNSAFE_HOST_RE = re.compile(r"[\s/\\?#@]")
+_UNSAFE_HOST_RE = re.compile(r"[\s/\\?#@\x00-\x1f\x7f]")
+_VALID_HOST_RE = re.compile(
+    r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$"
+)
 
 
 def _normalize_hostname(raw: str) -> str:
@@ -462,7 +636,16 @@ def _normalize_hostname(raw: str) -> str:
 
 
 def _is_safe_host_header(host: str) -> bool:
-    return 0 < len(host) <= 255 and not _UNSAFE_HOST_RE.search(host)
+    if not host or len(host) > 255 or _UNSAFE_HOST_RE.search(host):
+        return False
+    m = _VALID_HOST_RE.match(host)
+    if not m:
+        return False
+    if m.group(1) is not None:
+        port = int(m.group(1))
+        if port < 1 or port > 65535:
+            return False
+    return True
 
 
 def _normalize_origin_header(raw_origin: str) -> Optional[str]:
@@ -502,7 +685,12 @@ def _resolve_effective_scheme_and_host(
     trust_forwarded_host: bool,
 ) -> Tuple[str, str]:
     eff_scheme = (scheme or "https").lower()
-    eff_host = host or "localhost"
+    raw_host = (host or "").strip()
+    eff_host = (
+        raw_host
+        if raw_host and _is_safe_host_header(raw_host)
+        else (policy_hostname if policy_hostname and _is_safe_host_header(policy_hostname) else "localhost")
+    )
     fwd_host_parts = [p.strip() for p in (lower_headers.get("x-forwarded-host") or "").split(",") if p.strip()]
     raw_fwd_host = fwd_host_parts[-1] if fwd_host_parts else ""
     fwd_proto_parts = [
@@ -515,14 +703,14 @@ def _resolve_effective_scheme_and_host(
     if raw_fwd_host and _is_safe_host_header(raw_fwd_host):
         norm_fwd = _normalize_hostname(raw_fwd_host)
         matches_policy_or_subdomain = False
+        matches_policy_exact_or_www = False
         if policy_hostname:
             norm_policy = _normalize_hostname(policy_hostname)
             bare_fwd = norm_fwd[4:] if norm_fwd.startswith("www.") else norm_fwd
             bare_policy = norm_policy[4:] if norm_policy.startswith("www.") else norm_policy
-            matches_policy_or_subdomain = (
-                norm_fwd == norm_policy
-                or bare_fwd == bare_policy
-                or norm_fwd.endswith(f".{bare_policy}")
+            matches_policy_exact_or_www = norm_fwd == norm_policy or bare_fwd == bare_policy
+            matches_policy_or_subdomain = matches_policy_exact_or_www or norm_fwd.endswith(
+                f".{bare_policy}"
             )
         if trust_forwarded_host:
             # MED-20: Even with trust_forwarded_host=True, reject spoofed X-Forwarded-Host values
@@ -532,17 +720,23 @@ def _resolve_effective_scheme_and_host(
             ):
                 eff_host = raw_fwd_host
                 trusted_host_applied = True
-        elif policy_hostname and matches_policy_or_subdomain:
+        elif policy_hostname and matches_policy_exact_or_www:
+            # MED-09 (Internal Pentest #6): When trust_forwarded_host=False, restrict to exact/www
+            # matches only (matching @23pass/node); never honor arbitrary `*.policy` subdomains.
             eff_host = raw_fwd_host
             trusted_host_applied = True
 
     if raw_fwd_proto in ("https", "http"):
-        if (
-            trust_forwarded_host
-            or trusted_host_applied
-            or (eff_scheme == "http" and raw_fwd_proto == "https" and not _is_local_hostname(eff_host))
+        if trust_forwarded_host:
+            # Never downgrade a non-local HTTPS request to HTTP even under trust_forwarded_host
+            if not (eff_scheme == "https" and raw_fwd_proto == "http" and not _is_local_hostname(eff_host)):
+                eff_scheme = raw_fwd_proto
+        elif raw_fwd_proto == "https" and eff_scheme == "http" and (
+            trusted_host_applied or not _is_local_hostname(eff_host)
         ):
-            eff_scheme = raw_fwd_proto
+            # MED-09 (Internal Pentest #6): Permit http -> https proxy upgrades only; never allow
+            # untrusted X-Forwarded-Proto: http to downgrade an incoming https request.
+            eff_scheme = "https"
 
     return eff_scheme, eff_host
 
@@ -553,6 +747,59 @@ _SYNC_BACKOFF_BASE_SECONDS = 5.0
 _SYNC_BACKOFF_MAX_SECONDS = 60.0
 
 
+def _parse_network_for_intersection(raw_entry: str) -> Optional[Any]:
+    entry = str(raw_entry).strip()
+    if not entry:
+        return None
+    if "/" in entry:
+        addr_part, prefix_part = entry.split("/", 1)
+        addr_part = addr_part.strip()
+        if addr_part.startswith("[") and addr_part.endswith("]"):
+            entry = f"{addr_part[1:-1]}/{prefix_part.strip()}"
+    elif entry.startswith("[") and entry.endswith("]"):
+        entry = entry[1:-1]
+    try:
+        net = ipaddress.ip_network(entry, strict=False)
+    except ValueError:
+        return None
+    if net.prefixlen == 0:
+        return None
+    if isinstance(net, ipaddress.IPv6Network) and net.prefixlen >= 96 and net.network_address.ipv4_mapped is not None:
+        v4_prefix = net.prefixlen - 96
+        if v4_prefix < 1:
+            return None
+        return ipaddress.IPv4Network(f"{net.network_address.ipv4_mapped}/{v4_prefix}", strict=False)
+    return net
+
+
+def _intersect_ip_ranges(a: List[str], b: List[str]) -> List[str]:
+    if not a or not b:
+        return []
+    if "*" in a:
+        return list(b)
+    if "*" in b:
+        return list(a)
+    nets_a = [n for n in (_parse_network_for_intersection(x) for x in a) if n is not None]
+    nets_b = [n for n in (_parse_network_for_intersection(x) for x in b) if n is not None]
+    seen: set[str] = set()
+    out: List[str] = []
+    for na in nets_a:
+        for nb in nets_b:
+            if na.version != nb.version:
+                continue
+            winner = None
+            if na.subnet_of(nb):
+                winner = na
+            elif nb.subnet_of(na):
+                winner = nb
+            if winner is not None:
+                key = str(winner)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(key)
+    return out
+
+
 def _compile_ip_allowlist(allowlist: List[str]) -> Tuple[FrozenSet[str], Tuple[Any, ...]]:
     exact_ips: List[str] = []
     cidrs: List[Any] = []
@@ -561,16 +808,37 @@ def _compile_ip_allowlist(allowlist: List[str]) -> Tuple[FrozenSet[str], Tuple[A
         if not entry:
             continue
         if "/" not in entry:
+            clean_exact = entry[1:-1] if entry.startswith("[") and entry.endswith("]") else entry
             try:
-                addr = ipaddress.ip_address(entry)
+                addr = ipaddress.ip_address(clean_exact)
                 if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
                     addr = addr.ipv4_mapped
                 exact_ips.append(str(addr).lower())
             except ValueError:
-                exact_ips.append(entry.lower())
+                continue
             continue
         try:
-            cidrs.append(ipaddress.ip_network(entry, strict=False))
+            net_part, prefix_part = entry.split("/", 1)
+            clean_net = net_part.strip()
+            if clean_net.startswith("[") and clean_net.endswith("]"):
+                clean_net = clean_net[1:-1]
+            net = ipaddress.ip_network(f"{clean_net}/{prefix_part.strip()}", strict=False)
+            # P16-HIGH-01: Reject /0 catch-alls at runtime and unwrap IPv4-mapped IPv6 CIDRs
+            if net.prefixlen < 1:
+                continue
+            if (
+                isinstance(net, ipaddress.IPv6Network)
+                and net.prefixlen >= 96
+                and net.network_address.ipv4_mapped is not None
+            ):
+                v4_prefix = net.prefixlen - 96
+                if v4_prefix < 1:
+                    continue
+                net = ipaddress.IPv4Network(
+                    f"{net.network_address.ipv4_mapped}/{v4_prefix}",
+                    strict=False,
+                )
+            cidrs.append(net)
         except ValueError:
             continue
     return frozenset(exact_ips), tuple(cidrs)
@@ -609,11 +877,15 @@ def _is_ip_in_allowlist(client_ip: Optional[str], allowlist: List[str]) -> bool:
 
 
 def _parse_cookie_header(raw_cookie_header: str) -> Dict[str, str]:
+    # LOW-05 (Internal Pentest #6): Use first-wins parsing (RFC 6265 §5.4 sends more-specific
+    # cookies first, matching @23pass/node) so broader trailing cookies cannot shadow primary cookies.
     cookies: Dict[str, str] = {}
     for part in (raw_cookie_header or "").split(";"):
         if "=" in part:
             k, v = part.split("=", 1)
-            cookies[k.strip()] = v.strip()
+            key = k.strip()
+            if key and key not in cookies:
+                cookies[key] = v.strip()
     return cookies
 
 
@@ -636,30 +908,56 @@ def _sign_callback_state_cookie(
     return f"{payload}.{sig}"
 
 
+def _compute_callback_state_hash(nonce: str) -> str:
+    return (
+        base64.urlsafe_b64encode(hashlib.sha256(nonce.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+
+
+def _parse_iso_timestamp_sec(raw: Optional[str]) -> Optional[int]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = int(dt.timestamp())
+        return ts if ts > 0 else None
+    except Exception:
+        return None
+
+
 def _verify_callback_state_cookie(
     raw_value: str,
     secret: Union[str, bytes],
     expected_host: str,
     now_sec: Optional[int] = None,
-) -> bool:
+) -> Optional[str]:
     now = int(time.time()) if now_sec is None else int(now_sec)
     secret_bytes = secret if isinstance(secret, bytes) else secret.encode("utf-8")
     parts = (raw_value or "").strip().split(".")
     if len(parts) != 4 or parts[0] != "v1":
-        return False
+        return None
     _, nonce, exp_str, sig_b64 = parts
     if not nonce or not exp_str.isdigit() or not sig_b64:
-        return False
+        return None
     exp = int(exp_str)
     if exp < now or exp > now + CALLBACK_STATE_TTL_SECONDS + 60:
-        return False
+        return None
     expected_sig_raw = hmac.new(
         secret_bytes,
         f"cb_state:{_normalize_hostname(expected_host)}:v1.{nonce}.{exp_str}".encode("utf-8"),
         hashlib.sha256,
     ).digest()
     expected_sig = base64.urlsafe_b64encode(expected_sig_raw).rstrip(b"=").decode("ascii")
-    return hmac.compare_digest(expected_sig, sig_b64)
+    if not hmac.compare_digest(expected_sig, sig_b64):
+        return None
+    return nonce
 
 
 def _is_compact_jwt_syntax(token: str) -> bool:
@@ -748,7 +1046,7 @@ def _build_callback_state_error_response(
     return 403, headers, body.encode("utf-8")
 
 
-def _peek_unverified_jwt_lane(token: str) -> Optional[str]:
+def _peek_unverified_jwt_payload(token: str) -> Optional[Dict[str, Any]]:
     parts = (token or "").split(".")
     if len(parts) != 3 or not parts[1]:
         return None
@@ -756,10 +1054,15 @@ def _peek_unverified_jwt_lane(token: str) -> Optional[str]:
         pad = "=" * ((4 - len(parts[1]) % 4) % 4)
         decoded = base64.urlsafe_b64decode((parts[1] + pad).encode("ascii"))
         parsed = json.loads(decoded.decode("utf-8"))
-        lane = parsed.get("kyc_lane") if isinstance(parsed, dict) else None
-        return lane if isinstance(lane, str) else None
+        return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
+
+
+def _peek_unverified_jwt_lane(token: str) -> Optional[str]:
+    parsed = _peek_unverified_jwt_payload(token)
+    lane = parsed.get("kyc_lane") if isinstance(parsed, dict) else None
+    return lane if isinstance(lane, str) else None
 
 
 @dataclass
@@ -776,8 +1079,11 @@ class Pass23Config:
     local_only: bool = False
     fallback_policy: Optional[Dict[str, Any]] = None
     allow_insecure_local_cookie: bool = False
+    allow_dev_headers: Optional[bool] = None
     trust_forwarded_host: bool = False
     trust_forwarded_headers_without_peer_ip: bool = False
+    trusted_proxy_hops: int = 1
+    trust_23pass_worker_headers: bool = False
     require_callback_state: bool = True
     trusted_geo_provider: str = "auto"
     geo_lookup: bool = True
@@ -808,11 +1114,14 @@ class Pass23VerifyResult:
     email_verified: Optional[bool] = None
     email_policy_hash: Optional[str] = None
     scopes: Optional[List[str]] = None
+    missing_scopes: Optional[List[str]] = None
     session_max_age: Optional[int] = None
     allowed_routes: Optional[List[str]] = None
     break_glass_code: Optional[str] = None
+    cb_state_hash: Optional[str] = None
     token_use: Optional[str] = None
     jti: Optional[str] = None
+    issued_at: Optional[str] = None
     expires_at: Optional[str] = None
     fail_open: Optional[bool] = None
 
@@ -831,6 +1140,10 @@ class Pass23RequestContext:
     scopes: Optional[List[str]] = None
     user_id: Optional[str] = None
     break_glass_code: Optional[str] = None
+    edge_tcp_rtt_ms: Optional[int] = None
+    edge_colo: Optional[str] = None
+    latency_anomaly: Optional[str] = None
+    suspected_stealth_vpn: bool = False
     clear_cookies: List[Tuple[str, str]] = field(default_factory=list)
 
 
@@ -924,6 +1237,52 @@ _UNAUTH_ACTION_RANK: Dict[str, int] = {
 CONFLICTING_EMAIL_POLICY_HASH_SENTINEL = "__pass23_conflicting_email_policy__"
 
 
+def _normalize_allowed_countries_input(raw: Any) -> List[str]:
+    if not isinstance(raw, list):
+        return ["AU"]
+    if len(raw) == 0:
+        return []
+    cleaned: List[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        code = item.strip().upper()
+        if code == "*":
+            return ["*"]
+        if len(code) == 2 and code.isascii() and code.isalpha() and code not in cleaned:
+            cleaned.append(code)
+    return cleaned
+
+
+def _resolve_biometric_and_country_policy(
+    *,
+    min_identity_strength: Any,
+    allow_biometric: Any,
+    biometric_only: Any,
+    allowed_countries: Any,
+) -> Tuple[str, bool, bool, List[str]]:
+    """Normalizes the 2-axis Assurance Level x Biometric & Country Filter policy invariant
+    (cross-SDK parity with `@23pass/node`), preserving explicit empty deny-all `[]`."""
+    raw_strength = _normalize_strength(min_identity_strength, "standard")
+    countries = _normalize_allowed_countries_input(allowed_countries)
+    includes_au = ("*" in countries) or ("AU" in countries)
+    includes_non_au = ("*" in countries) or any(c != "AU" for c in countries)
+
+    if raw_strength == "strong":
+        if len(countries) == 0 or not includes_au:
+            return "strong", False, False, []
+        return "strong", False, False, ["AU"]
+
+    if len(countries) == 0:
+        eff_strength = "standard" if (raw_strength == "lite" and bool(biometric_only)) else raw_strength
+        return eff_strength, bool(allow_biometric), bool(biometric_only), []
+
+    bio_only = (not includes_au) or bool(biometric_only)
+    allow_bio = bio_only or includes_non_au or bool(allow_biometric)
+    eff_strength = "standard" if bio_only else raw_strength
+    return eff_strength, allow_bio, bio_only, countries
+
+
 def _merge_protected_route_rules(
     matched_rules: List[Dict[str, Any]],
     policy: Dict[str, Any],
@@ -935,17 +1294,20 @@ def _merge_protected_route_rules(
     policy_gate = "all_traffic" if policy.get("gate_policy") == "all_traffic" else "foreign_only"
     policy_strength = _normalize_strength(policy.get("min_identity_strength"), "standard")
     policy_hwk = bool(policy.get("require_hardware_key", False))
+    policy_require_medicare = bool(policy.get("require_medicare", False))
+    policy_allow_biometric = bool(policy.get("allow_biometric", False))
     policy_biometric_only = bool(policy.get("biometric_only", False))
-    raw_policy_countries = policy.get("allowed_countries")
-    policy_countries = (
-        [str(c).strip().upper() for c in raw_policy_countries if isinstance(c, str) and c.strip()]
-        if isinstance(raw_policy_countries, list)
-        else ["AU"]
-    )
+    policy_countries = _normalize_allowed_countries_input(policy.get("allowed_countries"))
     raw_policy_physical = policy.get("allowed_physical_countries")
     policy_physical_countries = (
         [str(c).strip().upper() for c in raw_policy_physical if isinstance(c, str) and c.strip()]
         if isinstance(raw_policy_physical, list)
+        else ["*"]
+    )
+    raw_policy_ip_ranges = policy.get("allowed_ip_ranges")
+    policy_ip_ranges = (
+        [str(x).strip() for x in raw_policy_ip_ranges if isinstance(x, str) and x.strip()]
+        if isinstance(raw_policy_ip_ranges, list)
         else ["*"]
     )
     policy_email_hash = (
@@ -964,9 +1326,12 @@ def _merge_protected_route_rules(
     merged_strength = "lite"
     merged_strength_rank = 0
     merged_hwk = False
+    merged_require_medicare = False
+    merged_allow_biometric = True
     merged_biometric_only = False
     merged_countries: Optional[List[str]] = None
     merged_physical_countries: Optional[List[str]] = None
+    merged_ip_ranges: Optional[List[str]] = None
     merged_email_hash: Optional[str] = None
     merged_scopes: List[str] = []
     max_min_age: Optional[int] = None
@@ -979,14 +1344,10 @@ def _merge_protected_route_rules(
         if eff_gate == "all_traffic":
             merged_gate = "all_traffic"
 
-        eff_strength = _normalize_strength(
+        eff_strength_input = _normalize_strength(
             rule.get("min_identity_strength") or policy_strength,
             policy_strength,
         )
-        s_rank = _KYC_STRENGTH_RANK.get(eff_strength, 0)
-        if s_rank > merged_strength_rank:
-            merged_strength_rank = s_rank
-            merged_strength = eff_strength
 
         eff_hwk = (
             bool(rule.get("require_hardware_key"))
@@ -996,20 +1357,52 @@ def _merge_protected_route_rules(
         if eff_hwk:
             merged_hwk = True
 
-        eff_bio = (
+        eff_medicare = (
+            bool(rule.get("require_medicare"))
+            if rule.get("require_medicare") is not None
+            else policy_require_medicare
+        )
+        if eff_medicare:
+            merged_require_medicare = True
+
+        eff_allow_bio_input = (
+            bool(rule.get("allow_biometric"))
+            if rule.get("allow_biometric") is not None
+            else policy_allow_biometric
+        )
+        eff_bio_only_input = (
             bool(rule.get("biometric_only"))
             if rule.get("biometric_only") is not None
             else policy_biometric_only
         )
-        if eff_bio:
-            merged_biometric_only = True
-
         raw_r_countries = rule.get("allowed_countries")
-        eff_countries = (
-            [str(c).strip().upper() for c in raw_r_countries if isinstance(c, str) and c.strip()]
+        eff_countries_input = (
+            _normalize_allowed_countries_input(raw_r_countries)
             if isinstance(raw_r_countries, list)
             else policy_countries
         )
+
+        # HIGH-06 (Internal Pentest #9): Normalize each matched rule individually first, then
+        # merge `allow_biometric` with restrictive-AND and `biometric_only` with OR.
+        rule_strength, rule_allow_bio, rule_bio_only, eff_countries = (
+            _resolve_biometric_and_country_policy(
+                min_identity_strength=eff_strength_input,
+                allow_biometric=eff_allow_bio_input,
+                biometric_only=eff_bio_only_input,
+                allowed_countries=eff_countries_input,
+            )
+        )
+
+        s_rank = _KYC_STRENGTH_RANK.get(rule_strength, 0)
+        if s_rank > merged_strength_rank:
+            merged_strength_rank = s_rank
+            merged_strength = rule_strength
+
+        if not rule_allow_bio:
+            merged_allow_biometric = False
+        if rule_bio_only:
+            merged_biometric_only = True
+
         if merged_countries is None:
             merged_countries = list(eff_countries)
         elif "*" in merged_countries:
@@ -1030,6 +1423,17 @@ def _merge_protected_route_rules(
             merged_physical_countries = list(eff_physical)
         elif "*" not in eff_physical:
             merged_physical_countries = [c for c in merged_physical_countries if c in eff_physical]
+
+        raw_r_ip_ranges = rule.get("allowed_ip_ranges")
+        eff_ip_ranges = (
+            [str(x).strip() for x in raw_r_ip_ranges if isinstance(x, str) and x.strip()]
+            if isinstance(raw_r_ip_ranges, list)
+            else policy_ip_ranges
+        )
+        if merged_ip_ranges is None:
+            merged_ip_ranges = list(eff_ip_ranges)
+        else:
+            merged_ip_ranges = _intersect_ip_ranges(merged_ip_ranges, eff_ip_ranges)
 
         if "email_policy_hash" in rule:
             r_eh = rule.get("email_policy_hash")
@@ -1070,14 +1474,34 @@ def _merge_protected_route_rules(
             merged_action_rank = r_act_rank
             merged_action = r_act
 
+    if merged_strength == "strong":
+        merged_allow_biometric = False
+    if (
+        merged_countries is not None
+        and len(merged_countries) > 0
+        and "*" not in merged_countries
+        and "AU" not in merged_countries
+    ):
+        merged_biometric_only = True
+        if merged_strength == "lite":
+            merged_strength = "standard"
+    # HIGH-06 (Internal Pentest #9): Unsatisfiable overlapping-rule conflict
+    # (one rule forbids biometric while another requires biometric-only) -> fail closed deny-all.
+    if not merged_allow_biometric and merged_biometric_only:
+        merged_countries = []
+
     first["gate_policy"] = merged_gate
     first["min_identity_strength"] = merged_strength
     first["require_hardware_key"] = merged_hwk
+    first["require_medicare"] = merged_require_medicare
+    first["allow_biometric"] = merged_allow_biometric
     first["biometric_only"] = merged_biometric_only
     if merged_countries is not None:
         first["allowed_countries"] = merged_countries
     if merged_physical_countries is not None:
         first["allowed_physical_countries"] = merged_physical_countries
+    if merged_ip_ranges is not None:
+        first["allowed_ip_ranges"] = merged_ip_ranges
     if merged_email_hash is not None:
         first["email_policy_hash"] = merged_email_hash
     else:
@@ -1186,6 +1610,10 @@ def _match_pattern(path: str, pattern: str, *, case_insensitive: bool = True) ->
     if not raw:
         return False
     normalized = raw if raw.startswith("/") else "/" + raw
+    # MED-14: Collapse repeated slashes and strip trailing `/` (except `/`) before wildcard/prefix matching.
+    normalized = re.sub(r"/{2,}", "/", normalized)
+    if len(normalized) > 1 and normalized.endswith("/"):
+        normalized = normalized.rstrip("/") or "/"
     cand_path = path.lower() if case_insensitive else path
     if normalized in ("/*", "/**"):
         return True
@@ -1203,7 +1631,16 @@ def _match_pattern(path: str, pattern: str, *, case_insensitive: bool = True) ->
         return cand_path == base or cand_path.startswith(prefix)
     if "*" in normalized:
         pat_glob = normalized.lower() if case_insensitive else normalized
-        return _match_glob_pattern(pat_glob, cand_path)
+        if _match_glob_pattern(pat_glob, cand_path):
+            return True
+        if pat_glob.endswith("/**"):
+            base_glob = pat_glob
+            while base_glob.endswith("/**"):
+                base_glob = base_glob[:-3]
+            base_glob = (base_glob.rstrip("/") or "/") if base_glob else "/"
+            if _match_glob_pattern(base_glob, cand_path):
+                return True
+        return False
     exact = canonicalize_pathname(normalized)
     if case_insensitive:
         exact = exact.lower()
@@ -1240,6 +1677,10 @@ def verify_token(
     fail_open: Optional[bool] = None,
     timeout_seconds: float = 3.0,
     opener: Optional[Callable[..., Any]] = None,
+    expected_token_use: Optional[str] = None,
+    required_scopes: Optional[List[str]] = None,
+    pathname: Optional[str] = None,
+    method: Optional[str] = None,
 ) -> Pass23VerifyResult:
     """Action Guard verifier: validates and consumes a one-time 23pass_token via POST /api/v1/verify."""
     clean_secret = (secret_key or "").strip()
@@ -1264,10 +1705,23 @@ def verify_token(
         payload["ip"] = ip
     if expected_hostname:
         payload["expected_hostname"] = expected_hostname
+    effective_expected_token_use = (
+        expected_token_use if expected_token_use is not None else "sdk_action"
+    )
+    if effective_expected_token_use:
+        payload["expected_token_use"] = effective_expected_token_use
     if required_strength:
         payload["required_strength"] = required_strength
     if require_hardware_key:
         payload["require_hardware_key"] = True
+    if required_scopes:
+        clean_req_scopes = [s.strip() for s in required_scopes if isinstance(s, str) and s.strip()]
+        if clean_req_scopes:
+            payload["required_scopes"] = clean_req_scopes
+    if pathname:
+        payload["pathname"] = pathname
+    if method:
+        payload["method"] = method
 
     url = f"{safe_origin}/api/v1/verify"
     req = urllib.request.Request(
@@ -1346,6 +1800,12 @@ def verify_token(
         if isinstance(raw_scopes, list)
         else None
     )
+    raw_missing_scopes = data.get("missing_scopes")
+    clean_missing_scopes = (
+        [s.strip() for s in raw_missing_scopes if isinstance(s, str) and s.strip()]
+        if isinstance(raw_missing_scopes, list)
+        else None
+    )
     raw_allowed_routes = data.get("allowed_routes")
     clean_allowed_routes = (
         [r.strip() for r in raw_allowed_routes if isinstance(r, str) and r.strip().startswith("/")]
@@ -1390,11 +1850,14 @@ def verify_token(
             else None
         ),
         scopes=clean_scopes,
+        missing_scopes=clean_missing_scopes,
         session_max_age=clean_max_age,
         allowed_routes=clean_allowed_routes,
         break_glass_code=data.get("break_glass_code") if isinstance(data.get("break_glass_code"), str) else None,
+        cb_state_hash=data.get("cb_state_hash") if isinstance(data.get("cb_state_hash"), str) else None,
         token_use=data.get("token_use"),
         jti=data.get("jti"),
+        issued_at=data.get("issued_at") if isinstance(data.get("issued_at"), str) else None,
         expires_at=data.get("expires_at"),
         fail_open=resp_fail_open,
     )
@@ -1580,39 +2043,106 @@ class Pass23Guard:
                         del self._geo_inflight[prefix]
                 own_event.set()
 
+    def _default_cookie_issuer(self, policy: Optional[Dict[str, Any]] = None) -> str:
+        src = policy if isinstance(policy, dict) else self._policy
+        raw_origin = str(src.get("auth_origin") or "").strip() if isinstance(src, dict) else ""
+        if raw_origin:
+            try:
+                return _validate_outbound_origin(raw_origin)
+            except ValueError:
+                pass
+        return self.auth_origin
+
+    def _derive_v4_aes_key(self, expected_host: str) -> bytes:
+        aud = _normalize_hostname(expected_host)
+        return _hkdf_sha256(
+            self.cookie_secret,
+            b"23pass-pqc-py-session-v4",
+            f"23pass:py-session:v4:{aud}".encode("utf-8"),
+            32,
+        )
+
     def _sign_cookie(self, claims: Dict[str, Any]) -> str:
-        raw = json.dumps(claims, separators=(",", ":")).encode("utf-8")
+        payload = dict(claims)
+        raw_iss = payload.get("iss")
+        if not isinstance(raw_iss, str) or not raw_iss.strip():
+            payload["iss"] = self._default_cookie_issuer()
+        else:
+            payload["iss"] = raw_iss.strip().rstrip("/")
+        raw_aud = payload.get("aud")
+        norm_aud = _normalize_hostname(str(raw_aud or ""))
+        if norm_aud:
+            payload["aud"] = norm_aud
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if _AESGCM is not None:
+            key = self._derive_v4_aes_key(norm_aud)
+            iv = secrets.token_bytes(12)
+            aad = f"v4py:{norm_aud}:{payload['iss']}".encode("utf-8")
+            ct = _AESGCM(key).encrypt(iv, raw, aad)
+            iv_b64 = base64.urlsafe_b64encode(iv).decode("ascii").rstrip("=")
+            ct_b64 = base64.urlsafe_b64encode(ct).decode("ascii").rstrip("=")
+            return f"v4py.{iv_b64}.{ct_b64}"
         b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
         sig = hmac.new(self._cookie_key_v3, f"v3py.{b64}".encode("ascii"), hashlib.sha256).hexdigest()
         return f"v3py.{b64}.{sig}"
 
-    def _verify_cookie(self, value: str, expected_host: str) -> Optional[Dict[str, Any]]:
+    def _verify_cookie(
+        self,
+        value: str,
+        expected_host: str,
+        expected_issuer: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         parts = value.split(".")
-        if len(parts) != 3 or parts[0] not in ("v3py", "v2py"):
+        if len(parts) != 3:
             return None
-        ver, b64, sig = parts
-        if not b64 or not sig:
+        ver, seg1, seg2 = parts
+        if not seg1 or not seg2:
             return None
-        if ver == "v3py":
+        norm_host = _normalize_hostname(expected_host)
+        norm_expected_iss = (expected_issuer or self._default_cookie_issuer()).strip().rstrip("/")
+
+        # MED-10: Legacy raw-key v2py. cookies are unconditionally rejected; when `cryptography`
+        # AES-256-GCM is available, seal & verify `v4py.` with AEAD AAD bound to `(aud, iss)`.
+        if ver == "v4py":
+            if _AESGCM is None:
+                return None
+            try:
+                iv = base64.urlsafe_b64decode((seg1 + "=" * (-len(seg1) % 4)).encode("ascii"))
+                ct = base64.urlsafe_b64decode((seg2 + "=" * (-len(seg2) % 4)).encode("ascii"))
+                if len(iv) != 12 or len(ct) < 17:
+                    return None
+                key = self._derive_v4_aes_key(norm_host)
+                aad = f"v4py:{norm_host}:{norm_expected_iss}".encode("utf-8")
+                raw_plain = _AESGCM(key).decrypt(iv, ct, aad)
+                claims = json.loads(raw_plain.decode("utf-8"))
+            except Exception:
+                return None
+        elif ver == "v3py" and _AESGCM is None:
             expected_sig = hmac.new(
-                self._cookie_key_v3, f"v3py.{b64}".encode("ascii"), hashlib.sha256
+                self._cookie_key_v3, f"v3py.{seg1}".encode("ascii"), hashlib.sha256
             ).hexdigest()
+            if not hmac.compare_digest(seg2, expected_sig):
+                return None
+            padded = seg1 + "=" * (-len(seg1) % 4)
+            try:
+                claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+            except Exception:
+                return None
         else:
-            expected_sig = hmac.new(self.cookie_secret, b64.encode("ascii"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected_sig):
             return None
-        padded = b64 + "=" * (-len(b64) % 4)
-        try:
-            claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-        except Exception:
-            return None
+
         if not isinstance(claims, dict):
             return None
         if claims.get("token_use") in ("callback", "sdk_action"):
             return None
         if int(claims.get("exp", 0)) < int(time.time()):
             return None
-        if claims.get("aud") != expected_host:
+        claim_iss = claims.get("iss")
+        if not isinstance(claim_iss, str) or claim_iss.strip().rstrip("/") != norm_expected_iss:
+            return None
+        if _normalize_hostname(str(claims.get("aud") or "")) != norm_host:
+            return None
+        if claims.get("session_country") == "XX":
             return None
         lane = claims.get("lane")
         if lane not in _INTERACTIVE_SESSION_LANES and lane not in _BREAK_GLASS_SESSION_LANES:
@@ -1626,6 +2156,10 @@ class Pass23Guard:
         strength = claims.get("strength")
         if lane in _LITE_SESSION_LANES and strength is not None and strength != "lite":
             return None
+        raw_rms = claims.get("records_match_status")
+        if (lane == "strong_id_sms_bank" or strength == "strong") and raw_rms is not None:
+            if raw_rms not in ("match", "close_match"):
+                return None
         return claims
 
     def _is_valid_policy_document(self, data: Any) -> bool:
@@ -1644,6 +2178,22 @@ class Pass23Guard:
             return False
         raw_routes = data.get("protected_routes")
         if raw_routes is not None and not isinstance(raw_routes, list):
+            return False
+        raw_ttl = data.get("session_ttl_days")
+        if raw_ttl is not None and (
+            isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int) or raw_ttl < 0 or raw_ttl > 90
+        ):
+            return False
+        raw_min_age = data.get("min_age")
+        if raw_min_age is not None and (
+            isinstance(raw_min_age, bool)
+            or not isinstance(raw_min_age, int)
+            or raw_min_age < 1
+            or raw_min_age > 120
+        ):
+            return False
+        raw_revoked = data.get("revoked_users")
+        if raw_revoked is not None and not isinstance(raw_revoked, dict):
             return False
         return True
 
@@ -2118,7 +2668,8 @@ class Pass23Guard:
         )
 
         # Authenticated 23Pass integration probe (unauthenticated/invalid probes silently fall through)
-        if method.upper() == "GET" and canonical == CALLBACK_PATH:
+        # HIGH-02: Refuse suspicious raw path syntax so traversal/matrix paths never hit probe/callback.
+        if method.upper() == "GET" and not raw_path_is_suspicious and canonical == CALLBACK_PATH:
             probe_resp = self._handle_signed_probe(lower_headers, policy)
             if probe_resp is not None:
                 meta["skip"] = True
@@ -2130,10 +2681,17 @@ class Pass23Guard:
             else bool((policy or {}).get("fail_open", False))
         )
         provider = (self.config.trusted_geo_provider or "auto").strip().lower()
-        country, asns, geo_conflict, used_dev_geo = _extract_client_geo(
+        allow_dev_headers = (
+            bool(self.config.allow_dev_headers)
+            if self.config.allow_dev_headers is not None
+            else bool(self.config.allow_insecure_local_cookie)
+        )
+        trust_worker_headers = bool(self.config.trust_23pass_worker_headers)
+        country, asns, geo_conflict, used_dev_geo, edge_tcp_rtt_ms, edge_colo = _extract_client_geo(
             lower_headers,
-            self.config.allow_insecure_local_cookie,
+            allow_dev_headers,
             provider,
+            trust_worker_headers,
         )
         meta["country"] = country
         asn: Optional[int] = asns[0] if asns else None
@@ -2148,6 +2706,7 @@ class Pass23Guard:
             )
 
         expected_host = _normalize_hostname(str(policy.get("hostname", host)))
+        expected_issuer = self._default_cookie_issuer(policy)
         eff_scheme, eff_host = _resolve_effective_scheme_and_host(
             scheme,
             host,
@@ -2161,9 +2720,26 @@ class Pass23Guard:
             return Pass23RequestContext(False, "unmatched_passthrough", country, asn, "disabled"), None
 
         # Dedicated callback redemption
-        if canonical == CALLBACK_PATH:
+        if not raw_path_is_suspicious and canonical == CALLBACK_PATH:
             meta["is_callback"] = True
             meta["route_pattern"] = CALLBACK_PATH
+            # MED-11: Disallow GET (and other non-POST verbs) for callback token redemption.
+            # (Authenticated GET /__23pass/callback with X-23Pass-Probe is already handled above.)
+            if method.upper() != "POST":
+                return None, (
+                    405,
+                    [
+                        ("content-type", "application/json"),
+                        ("allow", "POST"),
+                        ("cache-control", "no-store"),
+                    ],
+                    json.dumps(
+                        {
+                            "error": "Callback token redemption requires POST.",
+                            "code": "callback_post_required",
+                        }
+                    ).encode("utf-8"),
+                )
             qs = urllib.parse.parse_qs(query_string)
             token = (qs.get("pass_token") or [""])[0].strip()
             next_path = (qs.get("next") or ["/"])[0].strip()
@@ -2220,8 +2796,12 @@ class Pass23Guard:
                         f"{DEV_CALLBACK_STATE_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
                     )
                 )
+            expected_cb_state_hash: Optional[str] = None
             if raw_state_cookie is not None:
-                if not _verify_callback_state_cookie(raw_state_cookie, self.cookie_secret, expected_host):
+                verified_state_nonce = _verify_callback_state_cookie(
+                    raw_state_cookie, self.cookie_secret, expected_host
+                )
+                if verified_state_nonce is None:
                     return None, _build_callback_state_error_response(
                         code="invalid_callback_state",
                         error="Invalid or expired callback state cookie",
@@ -2230,6 +2810,39 @@ class Pass23Guard:
                         is_html_browser=is_html_browser_nav,
                         extra_headers=state_clear_headers,
                     )
+                expected_cb_state_hash = _compute_callback_state_hash(verified_state_nonce)
+
+            def _check_cb_state_binding(
+                token_cb_hash: Optional[str],
+                _token_use_val: Optional[str],
+                lane_val: Optional[str],
+            ) -> Optional[Tuple[int, List[Tuple[str, str]], bytes]]:
+                if (lane_val or "") in _BREAK_GLASS_SESSION_LANES:
+                    return None
+                has_token_cb_hash = isinstance(token_cb_hash, str) and len(token_cb_hash) > 0
+                if expected_cb_state_hash is None and not has_token_cb_hash:
+                    return None
+                # MED-01 (Internal Pentest #6) & HIGH-05 (Internal Pentest #8): Enforce
+                # bidirectional cryptographic cb_state_hash binding on non-break-glass callbacks:
+                # 1) Whenever expected_cb_state_hash is present, the token MUST carry a matching hash.
+                # 2) Conversely, whenever the token carries a cb_state_hash, a valid matching state
+                #    cookie MUST be present — even for JSON/token-mode callbacks, same-origin JSON
+                #    POSTs, or require_callback_state=False.
+                if (
+                    expected_cb_state_hash is None
+                    or not has_token_cb_hash
+                    or not _CB_STATE_HASH_RE.match(token_cb_hash)
+                    or not hmac.compare_digest(expected_cb_state_hash, token_cb_hash)
+                ):
+                    return _build_callback_state_error_response(
+                        code="callback_state_mismatch",
+                        error="Callback state binding mismatch (restart verification from the protected site)",
+                        next_path=next_path,
+                        expected_host=expected_host,
+                        is_html_browser=is_html_browser_nav,
+                        extra_headers=state_clear_headers,
+                    )
+                return None
 
             sec_fetch_site = lower_headers.get("sec-fetch-site", "").strip().lower()
             raw_origin_hdr = lower_headers.get("origin", "").strip()
@@ -2259,9 +2872,25 @@ class Pass23Guard:
                 and cb_retry != "1"
                 and _is_compact_jwt_syntax(token)
             )
+            peeked_payload = _peek_unverified_jwt_payload(token) if _is_compact_jwt_syntax(token) else None
+            peeked_lane = (
+                peeked_payload.get("kyc_lane")
+                if isinstance(peeked_payload, dict) and isinstance(peeked_payload.get("kyc_lane"), str)
+                else None
+            )
+            peeked_token_use = (
+                peeked_payload.get("token_use")
+                if isinstance(peeked_payload, dict) and isinstance(peeked_payload.get("token_use"), str)
+                else None
+            )
+            peeked_cb_hash: Optional[str] = None
+            if isinstance(peeked_payload, dict) and "cb_state_hash" in peeked_payload and peeked_payload["cb_state_hash"] is not None:
+                raw_ph = peeked_payload["cb_state_hash"]
+                peeked_cb_hash = raw_ph if isinstance(raw_ph, str) else ""
+
             if (
                 can_attempt_same_origin_retry
-                and (_peek_unverified_jwt_lane(token) or "") not in _BREAK_GLASS_SESSION_LANES
+                and (peeked_lane or "") not in _BREAK_GLASS_SESSION_LANES
             ):
                 meta["skip"] = True
                 return None, _build_same_origin_callback_retry_response(token, next_path)
@@ -2271,7 +2900,7 @@ class Pass23Guard:
             if (
                 missing_required_state_cookie
                 and _is_compact_jwt_syntax(token)
-                and (_peek_unverified_jwt_lane(token) or "") not in _BREAK_GLASS_SESSION_LANES
+                and (peeked_lane or "") not in _BREAK_GLASS_SESSION_LANES
             ):
                 return None, _build_callback_state_error_response(
                     code="missing_callback_state",
@@ -2281,11 +2910,18 @@ class Pass23Guard:
                     is_html_browser=is_html_browser_nav,
                 )
 
+            # MED-11: Pre-check cb_state_hash on compact JWT BEFORE remote /api/v1/verify so CSRF cannot burn JTI
+            if peeked_payload is not None:
+                pre_bind_err = _check_cb_state_binding(peeked_cb_hash, peeked_token_use, peeked_lane)
+                if pre_bind_err is not None:
+                    return None, pre_bind_err
+
             cb_client_ip_info = _resolve_trusted_client_ip(
                 lower_headers,
                 peer_ip,
                 provider,
                 self.config.trust_forwarded_headers_without_peer_ip,
+                self.config.trusted_proxy_hops,
             )
             res = verify_token(
                 token=token,
@@ -2293,6 +2929,7 @@ class Pass23Guard:
                 auth_origin=self.auth_origin,
                 ip=cb_client_ip_info[0] if cb_client_ip_info is not None else None,
                 expected_hostname=expected_host,
+                expected_token_use="callback",
                 required_strength="lite",
                 timeout_seconds=self.config.timeout_seconds,
                 opener=self._opener,
@@ -2320,6 +2957,30 @@ class Pass23Guard:
                         {
                             "error": "Only interactive 23Pass verification tokens can establish a session cookie",
                             "code": "invalid_token_lane",
+                        }
+                    ).encode("utf-8"),
+                )
+            verified_cb_hash = (
+                res.cb_state_hash
+                if isinstance(res.cb_state_hash, str) and len(res.cb_state_hash) > 0
+                else peeked_cb_hash
+            )
+            post_bind_err = _check_cb_state_binding(
+                verified_cb_hash,
+                res.token_use or peeked_token_use,
+                res.kyc_lane,
+            )
+            if post_bind_err is not None:
+                return None, post_bind_err
+            # INFO-01 (Internal Pentest #7): Enforce strict token_use == "callback" allowlist when present.
+            if res.token_use is not None and res.token_use != "callback":
+                return None, (
+                    403,
+                    [("content-type", "application/json"), ("cache-control", "no-store")],
+                    json.dumps(
+                        {
+                            "error": "Only callback handoff tokens can establish a session cookie",
+                            "code": "invalid_token_use",
                         }
                     ).encode("utf-8"),
                 )
@@ -2377,6 +3038,7 @@ class Pass23Guard:
             cb_asns = list(asns)
             cb_edge_is_au_vpn = (
                 not used_dev_geo
+                and trust_worker_headers
                 and provider in ("cloudflare", "auto")
                 and lower_headers.get("x-23pass-cf-au-vpn", "").strip() == "1"
             )
@@ -2441,17 +3103,39 @@ class Pass23Guard:
                     is_html_browser=is_html_browser_nav,
                 )
             now_ts = int(time.time())
+            parsed_issued_at = _parse_iso_timestamp_sec(res.issued_at)
+            session_iat = (
+                min(parsed_issued_at, now_ts)
+                if parsed_issued_at is not None and parsed_issued_at > 0
+                else now_ts
+            )
+            cb_revoked_users = policy.get("revoked_users")
+            if isinstance(cb_revoked_users, dict):
+                raw_cb_revoked_at = cb_revoked_users.get(res.user_id.strip())
+                if isinstance(raw_cb_revoked_at, (int, float)) and int(raw_cb_revoked_at) > 0 and session_iat <= int(raw_cb_revoked_at):
+                    return None, (
+                        403,
+                        [("content-type", "application/json"), ("cache-control", "no-store")],
+                        json.dumps(
+                            {
+                                "error": "This 23Pass verification profile has been cleared and revoked",
+                                "code": "session_revoked",
+                            }
+                        ).encode("utf-8"),
+                    )
+            session_exp = min(now_ts + max_age, session_iat + 86400) if is_break_glass else (now_ts + max_age)
             cookie_payload: Dict[str, Any] = {
+                "iss": expected_issuer,
                 "sub": res.user_id.strip(),
                 "aud": expected_host,
                 "country": res.country or "AU",
                 "lane": res.kyc_lane,
                 "strength": session_strength,
                 "token_use": "session",
-                "iat": now_ts,
-                "exp": now_ts + max_age,
+                "iat": session_iat,
+                "exp": session_exp,
             }
-            if res.hardware_key_verified is True:
+            if res.hardware_key_verified is True and res.kyc_lane != "break_glass_unverified":
                 cookie_payload["hwk"] = True
             if res.records_match_status and res.kyc_lane != "break_glass_unverified":
                 cookie_payload["records_match_status"] = res.records_match_status
@@ -2464,7 +3148,14 @@ class Pass23Guard:
                 cookie_payload["allowed_routes"] = list(res.allowed_routes or [])
                 if res.break_glass_code:
                     cookie_payload["break_glass_code"] = res.break_glass_code
-            if not cb_geo_conflict and cb_country and cb_country != "XX" and len(cb_country) == 2:
+            cb_country_verified = bool(used_dev_geo or cb_is_pinned_cdn or cb_edge_geo_confirmed)
+            if (
+                cb_country_verified
+                and not cb_geo_conflict
+                and cb_country
+                and cb_country != "XX"
+                and len(cb_country) == 2
+            ):
                 cookie_payload["session_country"] = cb_country
                 if cb_country == "AU" and cb_is_au_vpn:
                     cookie_payload["session_au_vpn"] = True
@@ -2478,7 +3169,11 @@ class Pass23Guard:
                 expires_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(cookie_payload["exp"])))
                 return None, (
                     200,
-                    [("content-type", "application/json"), ("cache-control", "no-store")],
+                    [
+                        ("content-type", "application/json"),
+                        *state_clear_headers,
+                        ("cache-control", "no-store"),
+                    ],
                     json.dumps(
                         {
                             "ok": True,
@@ -2518,14 +3213,40 @@ class Pass23Guard:
                 b"",
             )
 
-        # Selective route matching across canonical AND uncollapsed raw/decoded path variants (MED-08)
+        # Selective route matching across canonical AND uncollapsed raw/decoded path variants (MED-08),
+        # plus additive HTTP method override headers (MED-13), `?_method=` query overrides (MED-07),
+        # and GET -> HEAD equivalence (MED-12).
+        effective_methods: List[str] = [method.upper()]
+        for override_hdr in _METHOD_OVERRIDE_HEADERS:
+            raw_override = lower_headers.get(override_hdr)
+            if raw_override:
+                for part in raw_override.split(","):
+                    norm_override = part.strip().upper()
+                    if (
+                        norm_override in _ALLOWED_OVERRIDE_HTTP_METHODS
+                        and norm_override not in effective_methods
+                    ):
+                        effective_methods.append(norm_override)
+        if query_string:
+            for q_override in urllib.parse.parse_qs(query_string, keep_blank_values=False).get(
+                "_method", []
+            ):
+                norm_q_override = q_override.strip().upper()
+                if (
+                    norm_q_override in _ALLOWED_OVERRIDE_HTTP_METHODS
+                    and norm_q_override not in effective_methods
+                ):
+                    effective_methods.append(norm_q_override)
+
         matched_rule: Optional[Dict[str, Any]] = None
         if policy.get("route_strategy", "protect_listed") == "protect_listed":
             protected_match_paths = _build_protected_route_match_paths(path, canonical, raw_path)
             matched_rules: List[Dict[str, Any]] = []
             for rule in policy.get("protected_routes") or []:
-                methods = [m.upper() for m in (rule.get("methods") or [])]
-                if methods and method.upper() not in methods:
+                methods = {m.upper() for m in (rule.get("methods") or [])}
+                if "GET" in methods:
+                    methods.add("HEAD")
+                if methods and not any(eff_m in methods for eff_m in effective_methods):
                     continue
                 rule_pattern = str(rule.get("pattern", ""))
                 if any(_match_pattern(cand_p, rule_pattern) for cand_p in protected_match_paths):
@@ -2547,10 +3268,64 @@ class Pass23Guard:
             peer_ip,
             provider,
             self.config.trust_forwarded_headers_without_peer_ip,
+            self.config.trusted_proxy_hops,
         )
         client_ip = client_ip_info[0] if client_ip_info is not None else None
         if _is_ip_in_compiled_allowlist(client_ip, compiled_ip_allowlist):
             return Pass23RequestContext(False, "ip_allowlist", country, asn, route_label), None
+
+        raw_rule_ip_ranges = (
+            matched_rule.get("allowed_ip_ranges") if matched_rule is not None else None
+        )
+        raw_site_ip_ranges = policy.get("allowed_ip_ranges")
+        if isinstance(raw_rule_ip_ranges, list):
+            effective_allowed_ip_ranges = [
+                str(x).strip() for x in raw_rule_ip_ranges if isinstance(x, str) and x.strip()
+            ]
+        elif isinstance(raw_site_ip_ranges, list):
+            effective_allowed_ip_ranges = [
+                str(x).strip() for x in raw_site_ip_ranges if isinstance(x, str) and x.strip()
+            ]
+        else:
+            effective_allowed_ip_ranges = ["*"]
+
+        if "*" not in effective_allowed_ip_ranges:
+            ip_range_ok = bool(
+                client_ip
+                and effective_allowed_ip_ranges
+                and _is_ip_in_compiled_allowlist(
+                    client_ip, _compile_ip_allowlist(effective_allowed_ip_ranges)
+                )
+            )
+            if not ip_range_ok:
+                meta["route_pattern"] = route_label
+                meta["country"] = country
+                meta["reason"] = "foreign"
+                if policy.get("mode") == "monitor":
+                    return (
+                        Pass23RequestContext(
+                            False,
+                            "monitor_would_gate",
+                            country,
+                            asn,
+                            route_label,
+                        ),
+                        None,
+                    )
+                return None, (
+                    403,
+                    [
+                        ("content-type", "application/json; charset=utf-8"),
+                        ("cache-control", "no-store"),
+                        ("x-23pass-block-reason", "ip_range_not_allowed"),
+                    ],
+                    json.dumps(
+                        {
+                            "error": "ip_range_not_allowed",
+                            "message": "Your current IP address is not within an allowed network range for this policy.",
+                        }
+                    ).encode("utf-8"),
+                )
 
         gate_policy = (matched_rule or {}).get("gate_policy") or policy.get("gate_policy", "foreign_only")
         age_require_id = bool(policy.get("age_require_id", False))
@@ -2559,34 +3334,75 @@ class Pass23Guard:
             "standard",
         )
         base_strength = "standard" if (age_require_id and raw_required_strength == "lite") else raw_required_strength
+        raw_rule_countries = matched_rule.get("allowed_countries") if matched_rule is not None else None
+        raw_site_countries = policy.get("allowed_countries")
+        # HIGH-09 / HIGH-06: Honor explicit empty lists [] from disjoint/conflicting overlapping rules as fail-closed deny-all.
+        if isinstance(raw_rule_countries, list):
+            raw_allowed_countries: Any = raw_rule_countries
+        elif isinstance(raw_site_countries, list):
+            raw_allowed_countries = raw_site_countries
+        else:
+            raw_allowed_countries = ["AU"]
+        raw_allow_biometric = (
+            bool(matched_rule.get("allow_biometric"))
+            if (matched_rule is not None and matched_rule.get("allow_biometric") is not None)
+            else bool(policy.get("allow_biometric", False))
+        )
+        raw_biometric_only = (
+            bool(matched_rule.get("biometric_only"))
+            if (matched_rule is not None and matched_rule.get("biometric_only") is not None)
+            else bool(policy.get("biometric_only", False))
+        )
+        (
+            resolved_bio_strength,
+            effective_allow_biometric,
+            effective_biometric_only,
+            effective_allowed_countries,
+        ) = _resolve_biometric_and_country_policy(
+            min_identity_strength=base_strength,
+            allow_biometric=raw_allow_biometric,
+            biometric_only=raw_biometric_only,
+            allowed_countries=raw_allowed_countries,
+        )
+
         required_scopes, required_min_age = _resolve_route_required_scopes(
-            policy, matched_rule, age_require_id=age_require_id, base_strength=base_strength
+            policy, matched_rule, age_require_id=age_require_id, base_strength=resolved_bio_strength
         )
         requires_id_for_scopes = any(
-            (_parse_age_scope(s) is not None) or s.startswith("au_state:") or s == "bank:name_matched"
+            (_parse_age_scope(s) is not None)
+            or s.startswith("au_state:")
+            or s == "bank:name_matched"
+            or s == "au_medicare"
             for s in required_scopes
         )
-        required_strength = (
-            "standard" if (requires_id_for_scopes and base_strength == "lite") else base_strength
+        effective_required_strength = (
+            "standard"
+            if (requires_id_for_scopes and resolved_bio_strength == "lite")
+            else resolved_bio_strength
         )
+        # HIGH-05 (Internal Pentest #9): Enforce supplementary Australian Medicare Card verification
+        # (`au_medicare`) whenever `require_medicare` is active and ID verification or biometric is enabled.
+        effective_require_medicare = (
+            bool(matched_rule.get("require_medicare"))
+            if (matched_rule is not None and matched_rule.get("require_medicare") is not None)
+            else bool(policy.get("require_medicare", False))
+        )
+        medicare_eligible = (
+            effective_required_strength != "lite"
+            or effective_allow_biometric
+            or effective_biometric_only
+        )
+        if effective_require_medicare and medicare_eligible:
+            if "au_medicare" not in required_scopes:
+                required_scopes.append("au_medicare")
+            if effective_required_strength == "lite":
+                effective_required_strength = "standard"
+
         required_hardware_key = (
             bool(matched_rule.get("require_hardware_key"))
             if (matched_rule is not None and matched_rule.get("require_hardware_key") is not None)
             else bool(policy.get("require_hardware_key", False))
         )
-        raw_rule_countries = matched_rule.get("allowed_countries") if matched_rule is not None else None
-        raw_site_countries = policy.get("allowed_countries")
-        # HIGH-09: Honor explicit empty lists [] from disjoint overlapping rules as fail-closed deny-all.
-        if isinstance(raw_rule_countries, list):
-            effective_allowed_countries = [
-                str(c).strip().upper() for c in raw_rule_countries if isinstance(c, str) and c.strip()
-            ]
-        elif isinstance(raw_site_countries, list):
-            effective_allowed_countries = [
-                str(c).strip().upper() for c in raw_site_countries if isinstance(c, str) and c.strip()
-            ]
-        else:
-            effective_allowed_countries = ["AU"]
 
         raw_rule_physical = (
             matched_rule.get("allowed_physical_countries") if matched_rule is not None else None
@@ -2610,14 +3426,6 @@ class Pass23Guard:
         effective_email_policy_hash: Optional[str] = (
             raw_eh.strip() if isinstance(raw_eh, str) and raw_eh.strip() else None
         )
-        effective_biometric_only = (
-            bool(matched_rule.get("biometric_only"))
-            if (matched_rule is not None and matched_rule.get("biometric_only") is not None)
-            else bool(policy.get("biometric_only", False))
-        )
-        effective_required_strength = (
-            "standard" if (effective_biometric_only and required_strength == "lite") else required_strength
-        )
 
         # Authoritative Cloudflare-edge /api/v1/geo lookup (cached by /24 or /48 prefix)
         resolved_country = country
@@ -2625,6 +3433,7 @@ class Pass23Guard:
         resolved_asns = list(asns)
         edge_is_au_vpn = (
             not used_dev_geo
+            and trust_worker_headers
             and provider in ("cloudflare", "auto")
             and lower_headers.get("x-23pass-cf-au-vpn", "").strip() == "1"
         )
@@ -2639,6 +3448,7 @@ class Pass23Guard:
         )
         public_prefix = client_ip_info[1] if (client_ip_info is not None and not client_ip_info[2]) else None
         edge_geo_confirmed = False
+        authoritative_edge_asn: Optional[int] = None
         needs_edge_lookup = (
             geo_lookup_enabled
             and not used_dev_geo
@@ -2663,8 +3473,10 @@ class Pass23Guard:
                     resolved_country = edge_country
                     resolved_geo_conflict = False
                     resolved_asns = []
-                if edge_asn is not None and edge_asn not in resolved_asns:
-                    resolved_asns.append(edge_asn)
+                if edge_asn is not None:
+                    authoritative_edge_asn = edge_asn
+                    if edge_asn not in resolved_asns:
+                        resolved_asns.append(edge_asn)
                 edge_is_au_vpn = edge_is_au_vpn or edge_vpn
             elif (
                 provider in ("edge", "auto")
@@ -2683,27 +3495,54 @@ class Pass23Guard:
             resolved_country = "XX"
             geo_lookup_failed_closed = True
 
+        # MED-10: Prefer authoritative /api/v1/geo ASN over raw header ASNs (preventing spoofed
+        # geo-satellite ASNs from exempting latency checks), while scanning all observed ASNs
+        # against au_vpn_asns so known VPN ASNs always fail closed.
         au_vpn_asns = compiled_au_vpn_asns
         matched_vpn_asn = next((a for a in resolved_asns if a in au_vpn_asns), None)
-        effective_asn = matched_vpn_asn if matched_vpn_asn is not None else (resolved_asns[0] if resolved_asns else None)
+        effective_asn = (
+            matched_vpn_asn
+            if matched_vpn_asn is not None
+            else (
+                authoritative_edge_asn
+                if authoritative_edge_asn is not None
+                else (resolved_asns[0] if resolved_asns else None)
+            )
+        )
         is_au_vpn = resolved_country == "AU" and block_au_vpns and (edge_is_au_vpn or matched_vpn_asn is not None)
         meta["route_pattern"] = route_label
         meta["country"] = resolved_country
 
-        # Check local header token (`X-23Pass-Token` / `Authorization: Bearer v3py.` or `v2py.`) or cookie (<0.1 ms)
+        # #503: Edge latency / PoP colo stealth-VPN anomaly check (demotes silent fast-path only)
+        has_edge_latency = edge_tcp_rtt_ms is not None or edge_colo is not None
+        latency_anomaly, suspected_stealth_vpn = evaluate_edge_latency_anomaly(
+            country=resolved_country,
+            asn=effective_asn,
+            edge_tcp_rtt_ms=edge_tcp_rtt_ms,
+            edge_colo=edge_colo,
+        )
+        ctx_latency_anomaly = latency_anomaly if has_edge_latency else None
+        ctx_stealth_vpn = suspected_stealth_vpn if has_edge_latency else False
+        stealth_vpn_fastpath_demote = (
+            resolved_country == "AU" and block_au_vpns and suspected_stealth_vpn
+        )
+
+        # Check local header token (`X-23Pass-Token` / `Authorization: Bearer v4py.` or `v3py.`) or cookie (<0.1 ms)
         # with identical geo-jump revocation, monotonic strength & hardware-key enforcement
         header_token = lower_headers.get("x-23pass-token", "").strip()
         if not header_token:
             auth_hdr = lower_headers.get("authorization", "").strip()
             if auth_hdr.lower().startswith("bearer "):
                 cand = auth_hdr[7:].strip()
-                if cand.startswith(("v3py.", "v2py.")):
+                if cand.startswith(("v4py.", "v3py.")):
                     header_token = cand
 
+        country_verified = bool(used_dev_geo or is_pinned_cdn or edge_geo_confirmed)
         cookie_hdr = lower_headers.get("cookie", "")
         if "*" not in effective_allowed_physical_countries:
             phys_ok = (
-                not resolved_geo_conflict
+                country_verified
+                and not resolved_geo_conflict
                 and len(resolved_country) == 2
                 and resolved_country.isalpha()
                 and resolved_country != "XX"
@@ -2738,11 +3577,7 @@ class Pass23Guard:
                         }
                     ).encode("utf-8"),
                 )
-        cookies: Dict[str, str] = {}
-        for part in cookie_hdr.split(";"):
-            if "=" in part:
-                k, v = part.split("=", 1)
-                cookies[k.strip()] = v.strip()
+        cookies = _parse_cookie_header(cookie_hdr)
         allow_dev_cookie = self.config.allow_insecure_local_cookie or (
             eff_scheme == "http"
             and _is_local_hostname(eff_host)
@@ -2765,7 +3600,7 @@ class Pass23Guard:
         missing_hardware_key_from_session = False
 
         for raw_session, decision_label in candidates:
-            claims = self._verify_cookie(raw_session, expected_host)
+            claims = self._verify_cookie(raw_session, expected_host, expected_issuer)
             if claims:
                 claim_sub = str(claims.get("sub") or "")
                 raw_revoked_at = revoked_map.get(claim_sub) if claim_sub else None
@@ -2811,7 +3646,10 @@ class Pass23Guard:
                     )
                 claim_lane = str(claims.get("lane", "default_id_sms"))
                 if claim_lane in _BREAK_GLASS_SESSION_LANES:
-                    if jumped or raw_path_is_suspicious:
+                    # LOW-07 (Internal Pentest #6): Defense-in-depth per-request break-glass TTL cap (<= 24h + 60s skew).
+                    bg_exp = int(claims.get("exp") or 0)
+                    bg_iat = int(claims.get("iat") or 0)
+                    if jumped or raw_path_is_suspicious or bg_exp <= bg_iat or (bg_exp - bg_iat) > 86460:
                         continue
                     raw_allowed = claims.get("allowed_routes")
                     allowed_routes = (
@@ -2899,9 +3737,16 @@ class Pass23Guard:
                     if raw_rms in ("none", "no_match", "close_match", "match")
                     else None
                 )
+                # HIGH-06 (Internal Pentest #9): Enforce biometric_only & allow_biometric: false against session lane.
+                lane_allowed = (
+                    effective_allow_biometric or claim_lane != "default_id_biometric"
+                ) and (
+                    not effective_biometric_only or claim_lane == "default_id_biometric"
+                )
                 if (
                     not jumped
                     and _satisfies_strength(claim_strength, effective_required_strength)
+                    and lane_allowed
                     and (not required_hardware_key or claim_hwk)
                     and country_satisfied
                     and email_policy_satisfied
@@ -2920,18 +3765,27 @@ class Pass23Guard:
                             hardware_key_verified=claim_hwk,
                             scopes=claim_scopes if claim_scopes else None,
                             user_id=str(claims.get("sub", "")),
+                            edge_tcp_rtt_ms=edge_tcp_rtt_ms,
+                            edge_colo=edge_colo,
+                            latency_anomaly=ctx_latency_anomaly,
+                            suspected_stealth_vpn=ctx_stealth_vpn,
                             clear_cookies=list(clear_cookie_headers),
                         ),
                         None,
                     )
 
+        # MED-05 & #503: Domestic fast-path requires foreign_only, no required_scopes, no Email Filter,
+        # not biometric_only, AU allowed in allowed_countries, clean AU IP, and no stealth-VPN anomaly.
         if (
             gate_policy == "foreign_only"
             and not required_scopes
             and not effective_email_policy_hash
+            and not effective_biometric_only
+            and ("*" in effective_allowed_countries or "AU" in effective_allowed_countries)
             and not resolved_geo_conflict
             and resolved_country == "AU"
             and not is_au_vpn
+            and not stealth_vpn_fastpath_demote
         ):
             return (
                 Pass23RequestContext(
@@ -2940,6 +3794,10 @@ class Pass23Guard:
                     "AU",
                     effective_asn,
                     route_label,
+                    edge_tcp_rtt_ms=edge_tcp_rtt_ms,
+                    edge_colo=edge_colo,
+                    latency_anomaly=ctx_latency_anomaly,
+                    suspected_stealth_vpn=ctx_stealth_vpn,
                     clear_cookies=list(clear_cookie_headers),
                 ),
                 None,
@@ -2953,7 +3811,7 @@ class Pass23Guard:
                 if gate_policy == "all_traffic"
                 else (
                     "au_vpn"
-                    if is_au_vpn
+                    if (is_au_vpn or stealth_vpn_fastpath_demote)
                     else ("asn_unavailable" if geo_lookup_failed_closed else "foreign")
                 )
             )
@@ -2967,6 +3825,10 @@ class Pass23Guard:
                     resolved_country,
                     effective_asn,
                     route_label,
+                    edge_tcp_rtt_ms=edge_tcp_rtt_ms,
+                    edge_colo=edge_colo,
+                    latency_anomaly=ctx_latency_anomaly,
+                    suspected_stealth_vpn=ctx_stealth_vpn,
                     clear_cookies=list(clear_cookie_headers),
                 ),
                 None,
@@ -2991,7 +3853,7 @@ class Pass23Guard:
                 if gate_policy == "all_traffic"
                 else (
                     "au_vpn"
-                    if is_au_vpn
+                    if (is_au_vpn or stealth_vpn_fastpath_demote)
                     else ("geo_unverified" if geo_lookup_failed_closed else "foreign_ip")
                 )
             )
@@ -3006,10 +3868,17 @@ class Pass23Guard:
         verify_url = f"{verify_origin}/verify?{params}"
 
         accept = lower_headers.get("accept", "").lower()
-        is_nav = method.upper() in ("GET", "HEAD") and "text/html" in accept
+        sec_fetch_mode = lower_headers.get("sec-fetch-mode", "").strip().lower()
+        is_nav = method.upper() in ("GET", "HEAD") and (
+            "text/html" in accept or sec_fetch_mode == "navigate"
+        )
         unauth_action = (matched_rule or {}).get("unauth_action", "auto")
         if unauth_action == "redirect" or (unauth_action == "auto" and is_nav):
             cb_state_val = _sign_callback_state_cookie(self.cookie_secret, expected_host)
+            cb_nonce = cb_state_val.split(".")[1]
+            redirect_params = dict(params_dict)
+            redirect_params["cb_state_hash"] = _compute_callback_state_hash(cb_nonce)
+            redirect_verify_url = f"{verify_origin}/verify?{urllib.parse.urlencode(redirect_params)}"
             state_cookie_name = DEV_CALLBACK_STATE_COOKIE_NAME if allow_dev_cookie else CALLBACK_STATE_COOKIE_NAME
             state_cookie_parts = [
                 f"{state_cookie_name}={cb_state_val}",
@@ -3023,7 +3892,14 @@ class Pass23Guard:
             state_cookie_hdr = ("set-cookie", "; ".join(state_cookie_parts))
             return None, (
                 302,
-                [("location", verify_url), ("cache-control", "no-store"), *clear_cookie_headers, state_cookie_hdr],
+                [
+                    ("location", redirect_verify_url),
+                    ("cache-control", "no-store"),
+                    ("x-frame-options", "DENY"),
+                    ("content-security-policy", "frame-ancestors 'none'"),
+                    *clear_cookie_headers,
+                    state_cookie_hdr,
+                ],
                 b"",
             )
 

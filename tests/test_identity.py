@@ -155,6 +155,46 @@ class TestPass23Identity(unittest.TestCase):
         self.assertTrue(within_cap_ok)
         self.assertIsNone(within_cap_reason)
 
+        # LOW-07 (Internal Pentest #6): Reject negative tolerance_seconds
+        neg_ok, neg_reason = pass23.verify_webhook_signature(
+            raw_body, header, secret, tolerance_seconds=-5, now_unix_seconds=ts
+        )
+        self.assertFalse(neg_ok)
+        self.assertEqual(neg_reason, "timestamp_out_of_tolerance")
+
+        # LOW-05 (Internal Pentest #8): Reject NaN / Inf / bool tolerance_seconds and hash raw binary bytes directly
+        for bad_tol in (float("nan"), float("inf"), float("-inf"), True, False):
+            tol_ok, tol_reason = pass23.verify_webhook_signature(
+                raw_body, header, secret, tolerance_seconds=bad_tol, now_unix_seconds=ts
+            )
+            self.assertFalse(tol_ok)
+            self.assertEqual(tol_reason, "timestamp_out_of_tolerance")
+
+        non_utf8_bytes = b"\xff\xfe\x00\x80binary-webhook-body"
+        bin_sig = hmac.new(
+            secret.encode("utf-8"),
+            f"{ts}.".encode("ascii") + non_utf8_bytes,
+            hashlib.sha256,
+        ).hexdigest()
+        bin_header = f"t={ts},v1={bin_sig}"
+        bin_ok, bin_reason = pass23.verify_webhook_signature(
+            non_utf8_bytes, bin_header, secret, now_unix_seconds=ts + 5
+        )
+        self.assertTrue(bin_ok)
+        self.assertIsNone(bin_reason)
+
+        ba_ok, ba_reason = pass23.verify_webhook_signature(
+            bytearray(non_utf8_bytes), bin_header, secret, now_unix_seconds=ts + 5
+        )
+        self.assertTrue(ba_ok)
+        self.assertIsNone(ba_reason)
+
+        bin_bad_ok, bin_bad_reason = pass23.verify_webhook_signature(
+            non_utf8_bytes + b"\x01", bin_header, secret, now_unix_seconds=ts + 5
+        )
+        self.assertFalse(bin_bad_ok)
+        self.assertEqual(bin_bad_reason, "signature_mismatch")
+
     def test_identity_api_rejects_insecure_origin(self):
         with self.assertRaises(ValueError):
             pass23.create_identity_session(
@@ -167,6 +207,85 @@ class TestPass23Identity(unittest.TestCase):
                 session_id="ids_py_01",
                 api_origin="file:///etc/passwd",
             )
+
+    def test_empty_list_fields_sent_verbatim_med11(self):
+        captured = []
+
+        def fake_urlopen(req, timeout=10.0):
+            captured.append(json.loads(req.data.decode("utf-8")) if req.data else None)
+            return _FakeHttpResponse({"id": "ids_py_empty", "status": "requires_input"})
+
+        with patch("pass23.identity._SAFE_URL_OPENER.open", side_effect=fake_urlopen):
+            pass23.create_identity_session(
+                secret_key="sk_live_py_123456",
+                allowed_countries=[],
+                allowed_physical_countries=[],
+                allowed_ip_ranges=[],
+                ip_allowlist=[],
+                required_scopes=[],
+            )
+            pass23.create_identity_session(
+                secret_key="sk_live_py_123456",
+                allowed_ip_ranges=["203.0.113.0/24"],
+                ip_allowlist=["198.51.100.10"],
+            )
+            pass23.create_identity_session(
+                secret_key="sk_live_py_123456",
+            )
+
+        self.assertEqual(captured[0]["allowed_countries"], [])
+        self.assertEqual(captured[0]["allowed_physical_countries"], [])
+        self.assertEqual(captured[0]["allowed_ip_ranges"], [])
+        self.assertEqual(captured[0]["ip_allowlist"], [])
+        self.assertEqual(captured[0]["required_scopes"], [])
+        self.assertEqual(captured[1]["allowed_ip_ranges"], ["203.0.113.0/24"])
+        self.assertEqual(captured[1]["ip_allowlist"], ["198.51.100.10"])
+        self.assertNotIn("allowed_countries", captured[2])
+        self.assertNotIn("allowed_physical_countries", captured[2])
+        self.assertNotIn("allowed_ip_ranges", captured[2])
+        self.assertNotIn("ip_allowlist", captured[2])
+        self.assertNotIn("required_scopes", captured[2])
+
+    def test_internal_pentest_11_low08_webhook_timestamp_and_secret_trim(self):
+        raw_body = b'{"id":"evt_py_low08","type":"identity.session.verified"}'
+        secret = "whsec_py_low08_secret_123456"
+        ts = 1_790_000_000
+        sig_hex = hmac.new(
+            secret.encode("utf-8"),
+            f"{ts}.".encode("utf-8") + raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+
+        # Duplicate t= rejected
+        dup_ok, dup_reason = pass23.verify_webhook_signature(
+            raw_body=raw_body,
+            signature_header=f"t={ts},t={ts},v1={sig_hex}",
+            webhook_secret=secret,
+            now_unix_seconds=ts + 5,
+        )
+        self.assertFalse(dup_ok)
+        self.assertEqual(dup_reason, "malformed_signature_header")
+
+        # Overlong (>12 digits) or non-ASCII/non-digit t= rejected
+        for bad_ts in ("1234567890123", f"{ts}abc", f"+{ts}"):
+            bad_ok, bad_reason = pass23.verify_webhook_signature(
+                raw_body=raw_body,
+                signature_header=f"t={bad_ts},v1={sig_hex}",
+                webhook_secret=secret,
+                now_unix_seconds=ts + 5,
+            )
+            self.assertFalse(bad_ok)
+            self.assertEqual(bad_reason, "malformed_signature_header")
+
+        # Leading/trailing whitespace in webhook_secret is trimmed consistently
+        trimmed_ok, trimmed_reason = pass23.verify_webhook_signature(
+            raw_body=raw_body,
+            signature_header=f"t={ts},v1={sig_hex}",
+            webhook_secret=f"  {secret}\n",
+            now_unix_seconds=ts + 5,
+        )
+        self.assertTrue(trimmed_ok)
+        self.assertIsNone(trimmed_reason)
 
 
 if __name__ == "__main__":

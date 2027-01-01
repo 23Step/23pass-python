@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 import time
 import urllib.error
@@ -83,6 +84,8 @@ def create_identity_session(
     biometric_only: Optional[bool] = None,
     allowed_countries: Optional[List[str]] = None,
     allowed_physical_countries: Optional[List[str]] = None,
+    allowed_ip_ranges: Optional[List[str]] = None,
+    ip_allowlist: Optional[List[str]] = None,
     email_filter: Optional[Dict[str, Any]] = None,
     min_age: Optional[int] = None,
     required_scopes: Optional[List[str]] = None,
@@ -93,6 +96,9 @@ def create_identity_session(
     expected_bsb: Optional[str] = None,
     expected_account_number: Optional[str] = None,
     expected_email: Optional[str] = None,
+    expected_medicare_number: Optional[str] = None,
+    expected_medicare_irn: Optional[str] = None,
+    expected_medicare_allow_reissued: Optional[bool] = None,
     expected_pairwise_sub: Optional[str] = None,
     on_behalf_of: Optional[str] = None,
     max_verification_tier: Optional[str] = None,
@@ -123,15 +129,19 @@ def create_identity_session(
         payload["allow_biometric"] = allow_biometric
     if biometric_only is not None:
         payload["biometric_only"] = biometric_only
-    if allowed_countries:
+    if allowed_countries is not None:
         payload["allowed_countries"] = allowed_countries
-    if allowed_physical_countries:
+    if allowed_physical_countries is not None:
         payload["allowed_physical_countries"] = allowed_physical_countries
+    if allowed_ip_ranges is not None:
+        payload["allowed_ip_ranges"] = allowed_ip_ranges
+    if ip_allowlist is not None:
+        payload["ip_allowlist"] = ip_allowlist
     if email_filter:
         payload["email_filter"] = email_filter
     if min_age is not None:
         payload["min_age"] = min_age
-    if required_scopes:
+    if required_scopes is not None:
         payload["required_scopes"] = required_scopes
     if expected_full_name:
         payload["expected_full_name"] = expected_full_name
@@ -147,6 +157,12 @@ def create_identity_session(
         payload["expected_account_number"] = expected_account_number
     if expected_email:
         payload["expected_email"] = expected_email
+    if expected_medicare_number:
+        payload["expected_medicare_number"] = expected_medicare_number
+    if expected_medicare_irn:
+        payload["expected_medicare_irn"] = expected_medicare_irn
+    if expected_medicare_allow_reissued is not None:
+        payload["expected_medicare_allow_reissued"] = expected_medicare_allow_reissued
     if expected_pairwise_sub:
         payload["expected_pairwise_sub"] = expected_pairwise_sub
     if on_behalf_of:
@@ -272,9 +288,10 @@ def verify_webhook_signature(
     now_unix_seconds: Optional[int] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Verify the HMAC-SHA256 `X-23Pass-Signature` header (`t=<unix>,v1=<hex>`)."""
-    if not signature_header:
+    if not signature_header or not signature_header.strip():
         return False, "missing_signature_header"
-    if not webhook_secret:
+    clean_secret = webhook_secret.strip() if isinstance(webhook_secret, str) else ""
+    if not clean_secret:
         return False, "missing_webhook_secret"
 
     timestamp: Optional[int] = None
@@ -285,10 +302,14 @@ def verify_webhook_signature(
         key, val = part.split("=", 1)
         key = key.strip()
         val = val.strip()
-        if key == "t" and val.isascii() and val.isdigit() and 1 <= len(val) <= 12:
+        if key == "t":
+            # LOW-08 (Internal Pentest #11): Require strict 1-12 ASCII digits and reject duplicate `t=`.
+            if timestamp is not None or not (val.isascii() and val.isdigit() and 1 <= len(val) <= 12):
+                return False, "malformed_signature_header"
             parsed_ts = int(val)
-            if parsed_ts > 0:
-                timestamp = parsed_ts
+            if parsed_ts <= 0:
+                return False, "malformed_signature_header"
+            timestamp = parsed_ts
         elif key == "v1" and _HEX64_RE.match(val):
             if len(signatures) < _MAX_WEBHOOK_V1_SIGNATURES:
                 signatures.append(val.lower())
@@ -296,14 +317,28 @@ def verify_webhook_signature(
     if not timestamp or not signatures:
         return False, "malformed_signature_header"
 
+    if (
+        isinstance(tolerance_seconds, bool)
+        or not isinstance(tolerance_seconds, (int, float))
+        or not math.isfinite(tolerance_seconds)
+        or tolerance_seconds < 0
+    ):
+        return False, "timestamp_out_of_tolerance"
+
     now = int(now_unix_seconds if now_unix_seconds is not None else time.time())
     if abs(now - timestamp) > tolerance_seconds:
         return False, "timestamp_out_of_tolerance"
 
-    body_str = raw_body.decode("utf-8") if isinstance(raw_body, (bytes, bytearray)) else raw_body
+    body_bytes = (
+        raw_body
+        if isinstance(raw_body, bytes)
+        else bytes(raw_body)
+        if isinstance(raw_body, bytearray)
+        else raw_body.encode("utf-8")
+    )
     expected = hmac.new(
-        webhook_secret.encode("utf-8"),
-        f"{timestamp}.{body_str}".encode("utf-8"),
+        clean_secret.encode("utf-8"),
+        f"{timestamp}.".encode("ascii") + body_bytes,
         hashlib.sha256,
     ).hexdigest()
 

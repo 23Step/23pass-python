@@ -7,6 +7,7 @@ from .client import (
     Pass23RequestContext,
     Pass23VerifyResult,
     canonicalize_pathname,
+    evaluate_edge_latency_anomaly,
     verify_token,
 )
 from .identity import (
@@ -54,6 +55,7 @@ __all__ = [
     "clear_login_jwks_cache",
     "create_identity_session",
     "create_login_request",
+    "evaluate_edge_latency_anomaly",
     "exchange_login_code",
     "fetch_login_userinfo",
     "generate_pkce_pair",

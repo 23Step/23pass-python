@@ -3,7 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
-from .client import CALLBACK_PATH, Pass23Config, Pass23Guard, canonicalize_pathname
+from .client import (
+    CALLBACK_PATH,
+    Pass23Config,
+    Pass23Guard,
+    canonicalize_pathname,
+    has_suspicious_raw_path_syntax,
+)
 
 MAX_CALLBACK_BODY_BYTES = 64 * 1024
 
@@ -73,7 +79,13 @@ class Pass23ASGIMiddleware:
         host = headers.get("host") or "localhost"
 
         body = b""
-        if scope_type == "http" and canonical == CALLBACK_PATH and method == "POST":
+        # P17-LOW-12: Only drain callback request body when raw path has no suspicious traversal syntax.
+        if (
+            scope_type == "http"
+            and canonical == CALLBACK_PATH
+            and method == "POST"
+            and not has_suspicious_raw_path_syntax(raw_path_str or path)
+        ):
             chunks: List[bytes] = []
             total_bytes = 0
             while True:
@@ -182,7 +194,12 @@ class Pass23WSGIMiddleware:
         host = environ.get("HTTP_HOST") or "localhost"
 
         body = b""
-        if canonical == CALLBACK_PATH and method == "POST":
+        # P17-LOW-12: Only drain callback request body when raw path has no suspicious traversal syntax.
+        if (
+            canonical == CALLBACK_PATH
+            and method == "POST"
+            and not has_suspicious_raw_path_syntax(raw_path or path)
+        ):
             raw_len = environ.get("CONTENT_LENGTH")
             try:
                 length: Optional[int] = int(raw_len) if raw_len not in (None, "") else None
