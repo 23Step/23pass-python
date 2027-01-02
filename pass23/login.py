@@ -209,6 +209,7 @@ class Pass23LoginClaims:
     email_verified: Optional[bool] = None
     name: Optional[str] = None
     sso_authenticated: bool = False
+    social_provider: Optional[str] = None
     org_id: Optional[str] = None
     external_org_id: Optional[str] = None
     org_name: Optional[str] = None
@@ -233,6 +234,59 @@ class Pass23LoginTokenResult:
     claims: Pass23LoginClaims
 
 
+_ALLOWED_SOCIAL_PROVIDERS = frozenset({"google", "microsoft", "github"})
+
+
+def _normalize_social_provider(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    return cleaned if cleaned in _ALLOWED_SOCIAL_PROVIDERS else None
+
+
+def _resolve_social_provider_claim(payload: Dict[str, Any]) -> Optional[str]:
+    direct = _normalize_social_provider(payload.get("social_provider"))
+    if direct:
+        return direct
+    lane = payload.get("kyc_lane")
+    if isinstance(lane, str):
+        cleaned_lane = lane.strip().lower()
+        if cleaned_lane.startswith("social_"):
+            from_lane = _normalize_social_provider(cleaned_lane[len("social_") :])
+            if from_lane:
+                return from_lane
+    acr = payload.get("acr")
+    if isinstance(acr, str):
+        cleaned_acr = acr.strip().lower()
+        if cleaned_acr.startswith("urn:23pass:social:"):
+            from_acr = _normalize_social_provider(cleaned_acr[len("urn:23pass:social:") :])
+            if from_acr:
+                return from_acr
+    return None
+
+
+def is_kyc_verified_claims(claims: Pass23LoginClaims) -> bool:
+    """Return True strictly for KYC-verified human sessions (rejecting social-only and IdP-only SSO)."""
+    return claims.kyc_verified is True and claims.kyc_strength in ("lite", "standard", "strong")
+
+
+def satisfies_login_step_up(
+    claims: Pass23LoginClaims,
+    *,
+    min_strength: str = "lite",
+    require_hardware_key: bool = False,
+) -> bool:
+    """Return True when verified claims satisfy KYC verification, min_strength, and optional FIDO2 key."""
+    if not is_kyc_verified_claims(claims):
+        return False
+    req_strength = _normalize_strength(min_strength, "lite")
+    if not _satisfies_strength(claims.kyc_strength, req_strength):
+        return False
+    if require_hardware_key and not claims.hardware_key_verified:
+        return False
+    return True
+
+
 def generate_pkce_pair() -> Pass23PkcePair:
     """Generate an RFC 7636 PKCE S256 code_verifier and code_challenge pair."""
     verifier = _b64url_encode(secrets.token_bytes(32))
@@ -255,6 +309,7 @@ def build_login_url(
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
     prompt: Optional[str] = None,
+    social_provider: Optional[str] = None,
     organization: Optional[str] = None,
     login_hint: Optional[str] = None,
     auth_origin: Optional[str] = None,
@@ -297,6 +352,13 @@ def build_login_url(
         params.append(("acr_values", "urn:23pass:aal:3"))
     if prompt and prompt.strip():
         params.append(("prompt", prompt.strip()))
+    if social_provider is not None:
+        normalized_social = _normalize_social_provider(social_provider)
+        if not normalized_social:
+            raise ValueError(
+                f"23Pass Login social_provider must be one of 'google', 'microsoft', or 'github' (got {social_provider!r})"
+            )
+        params.append(("social_provider", normalized_social))
     if organization and organization.strip():
         params.append(("organization", organization.strip()))
     if login_hint and login_hint.strip():
@@ -313,6 +375,7 @@ def create_login_request(
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
     prompt: Optional[str] = None,
+    social_provider: Optional[str] = None,
     organization: Optional[str] = None,
     login_hint: Optional[str] = None,
     state: Optional[str] = None,
@@ -334,6 +397,7 @@ def create_login_request(
         min_strength=min_strength,
         require_hardware_key=require_hardware_key,
         prompt=prompt,
+        social_provider=social_provider,
         organization=organization,
         login_hint=login_hint,
         auth_origin=issuer,
@@ -374,6 +438,7 @@ def _validate_id_token_claims(
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
     allow_idp_only_sso: bool = False,
+    allow_social_login: bool = False,
     now_ts: Optional[int] = None,
 ) -> Pass23LoginClaims:
     """Internal claim validation helper — always verify RS256 signature via verify_login_id_token."""
@@ -440,11 +505,16 @@ def _validate_id_token_claims(
         if not actual_nonce or not hmac.compare_digest(actual_nonce, expected_nonce):
             raise ValueError("23Pass Login id_token nonce mismatch")
 
+    social_provider = _resolve_social_provider_claim(payload)
     sso_authenticated = payload.get("sso_authenticated") is True
     is_idp_only_sso = allow_idp_only_sso and sso_authenticated
+    is_social_only_candidate = allow_social_login and social_provider is not None
     kyc_verified = payload.get("kyc_verified") is True
     if not kyc_verified and not is_idp_only_sso:
-        raise ValueError("23Pass Login id_token is not kyc_verified")
+        if not is_social_only_candidate:
+            raise ValueError("23Pass Login id_token is not kyc_verified")
+        if payload.get("email_verified") is False:
+            raise ValueError("23Pass Login social id_token requires a verified email address")
 
     kyc_strength = "none" if not kyc_verified else _normalize_strength(payload.get("kyc_strength"), "lite")
     # MED-13 (Internal Pentest #11): Enforce min_strength unconditionally whenever specified so
@@ -572,6 +642,7 @@ def _validate_id_token_claims(
         email_verified=parsed_email_verified,
         name=parsed_name,
         sso_authenticated=sso_authenticated,
+        social_provider=social_provider,
         org_id=parsed_org_id,
         external_org_id=parsed_ext_org_id,
         org_name=parsed_org_name,
@@ -595,6 +666,7 @@ def verify_login_id_token(
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
     allow_idp_only_sso: bool = False,
+    allow_social_login: bool = False,
     auth_origin: Optional[str] = None,
     now_ts: Optional[int] = None,
     timeout_seconds: float = 5.0,
@@ -654,6 +726,7 @@ def verify_login_id_token(
         min_strength=min_strength,
         require_hardware_key=require_hardware_key,
         allow_idp_only_sso=allow_idp_only_sso,
+        allow_social_login=allow_social_login,
         now_ts=now_ts,
     )
 
@@ -669,6 +742,7 @@ def exchange_login_code(
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
     allow_idp_only_sso: bool = False,
+    allow_social_login: bool = False,
     auth_origin: Optional[str] = None,
     timeout_seconds: float = 8.0,
     now_ts: Optional[int] = None,
@@ -749,6 +823,7 @@ def exchange_login_code(
         min_strength=min_strength,
         require_hardware_key=require_hardware_key,
         allow_idp_only_sso=allow_idp_only_sso,
+        allow_social_login=allow_social_login,
         auth_origin=issuer,
         now_ts=now_ts,
         timeout_seconds=timeout_seconds,

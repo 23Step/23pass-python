@@ -12,6 +12,8 @@ from pass23 import (
     exchange_login_code,
     fetch_login_userinfo,
     generate_pkce_pair,
+    is_kyc_verified_claims,
+    satisfies_login_step_up,
     verify_login_id_token,
 )
 
@@ -584,6 +586,95 @@ class TestPass23Login(unittest.TestCase):
                 client_id="p23oidc_p11",
                 allow_idp_only_sso=True,
                 min_strength="standard",
+                now_ts=now,
+                jwks=jwks,
+            )
+
+    def test_social_only_login_and_social_provider_hint(self):
+        req = create_login_request(
+            client_id="p23oidc_social_py",
+            redirect_uri="https://23security.io/api/auth/callback",
+            prompt="select_account",
+            social_provider="github",
+        )
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.authorize_url).query)
+        self.assertEqual(qs.get("social_provider"), ["github"])
+        self.assertEqual(qs.get("prompt"), ["select_account"])
+
+        with self.assertRaisesRegex(ValueError, "social_provider"):
+            build_login_url(
+                client_id="p23oidc_social_py",
+                redirect_uri="https://23security.io/api/auth/callback",
+                code_challenge=req.code_challenge,
+                state=req.state,
+                social_provider="invalid",
+            )
+
+        now = 1_790_000_000
+        jwks = _test_jwks("oidc-social-py")
+        social_payload = {
+            "iss": "https://auth.23pass.com",
+            "sub": "p23_py_social_1",
+            "aud": "p23oidc_social_py",
+            "iat": now,
+            "exp": now + 600,
+            "kyc_verified": False,
+            "kyc_strength": "none",
+            "kyc_lane": "social_google",
+            "acr": "urn:23pass:social:google",
+            "social_provider": "google",
+            "email": "alice@example.com",
+            "email_verified": True,
+        }
+        tok = _sign_rs256_jwt({"alg": "RS256", "typ": "JWT", "kid": "oidc-social-py"}, social_payload)
+
+        # Rejected by default
+        with self.assertRaisesRegex(ValueError, "kyc_verified"):
+            verify_login_id_token(tok, client_id="p23oidc_social_py", now_ts=now, jwks=jwks)
+
+        # Accepted with allow_social_login=True
+        claims = verify_login_id_token(
+            tok,
+            client_id="p23oidc_social_py",
+            allow_social_login=True,
+            now_ts=now,
+            jwks=jwks,
+        )
+        self.assertFalse(claims.kyc_verified)
+        self.assertEqual(claims.social_provider, "google")
+        self.assertFalse(is_kyc_verified_claims(claims))
+        self.assertFalse(satisfies_login_step_up(claims))
+
+        # Never bypasses min_strength or require_hardware_key
+        with self.assertRaisesRegex(ValueError, "strength"):
+            verify_login_id_token(
+                tok,
+                client_id="p23oidc_social_py",
+                allow_social_login=True,
+                min_strength="lite",
+                now_ts=now,
+                jwks=jwks,
+            )
+        with self.assertRaisesRegex(ValueError, "hardware_key"):
+            verify_login_id_token(
+                tok,
+                client_id="p23oidc_social_py",
+                allow_social_login=True,
+                require_hardware_key=True,
+                now_ts=now,
+                jwks=jwks,
+            )
+
+        # Unverified social email rejected even with allow_social_login=True
+        unverified_tok = _sign_rs256_jwt(
+            {"alg": "RS256", "typ": "JWT", "kid": "oidc-social-py"},
+            {**social_payload, "email_verified": False},
+        )
+        with self.assertRaisesRegex(ValueError, "verified email"):
+            verify_login_id_token(
+                unverified_tok,
+                client_id="p23oidc_social_py",
+                allow_social_login=True,
                 now_ts=now,
                 jwks=jwks,
             )
