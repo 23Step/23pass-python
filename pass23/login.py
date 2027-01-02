@@ -207,6 +207,21 @@ class Pass23LoginClaims:
     hardware_key_verified: bool = False
     email: Optional[str] = None
     email_verified: Optional[bool] = None
+    name: Optional[str] = None
+    sso_authenticated: bool = False
+    social_provider: Optional[str] = None
+    org_id: Optional[str] = None
+    external_org_id: Optional[str] = None
+    org_name: Optional[str] = None
+    org_slug: Optional[str] = None
+    org_verification_tier: Optional[str] = None
+    idp_provider: Optional[str] = None
+    idp_protocol: Optional[str] = None
+    groups: List[str] = field(default_factory=list)
+    roles: List[str] = field(default_factory=list)
+    org_roles: List[str] = field(default_factory=list)
+    org_role: Optional[str] = None
+    idp_groups: List[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -217,6 +232,59 @@ class Pass23LoginTokenResult:
     id_token: str
     scope: str
     claims: Pass23LoginClaims
+
+
+_ALLOWED_SOCIAL_PROVIDERS = frozenset({"google", "microsoft", "github"})
+
+
+def _normalize_social_provider(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    return cleaned if cleaned in _ALLOWED_SOCIAL_PROVIDERS else None
+
+
+def _resolve_social_provider_claim(payload: Dict[str, Any]) -> Optional[str]:
+    direct = _normalize_social_provider(payload.get("social_provider"))
+    if direct:
+        return direct
+    lane = payload.get("kyc_lane")
+    if isinstance(lane, str):
+        cleaned_lane = lane.strip().lower()
+        if cleaned_lane.startswith("social_"):
+            from_lane = _normalize_social_provider(cleaned_lane[len("social_") :])
+            if from_lane:
+                return from_lane
+    acr = payload.get("acr")
+    if isinstance(acr, str):
+        cleaned_acr = acr.strip().lower()
+        if cleaned_acr.startswith("urn:23pass:social:"):
+            from_acr = _normalize_social_provider(cleaned_acr[len("urn:23pass:social:") :])
+            if from_acr:
+                return from_acr
+    return None
+
+
+def is_kyc_verified_claims(claims: Pass23LoginClaims) -> bool:
+    """Return True strictly for KYC-verified human sessions (rejecting social-only and IdP-only SSO)."""
+    return claims.kyc_verified is True and claims.kyc_strength in ("lite", "standard", "strong")
+
+
+def satisfies_login_step_up(
+    claims: Pass23LoginClaims,
+    *,
+    min_strength: str = "lite",
+    require_hardware_key: bool = False,
+) -> bool:
+    """Return True when verified claims satisfy KYC verification, min_strength, and optional FIDO2 key."""
+    if not is_kyc_verified_claims(claims):
+        return False
+    req_strength = _normalize_strength(min_strength, "lite")
+    if not _satisfies_strength(claims.kyc_strength, req_strength):
+        return False
+    if require_hardware_key and not claims.hardware_key_verified:
+        return False
+    return True
 
 
 def generate_pkce_pair() -> Pass23PkcePair:
@@ -241,6 +309,9 @@ def build_login_url(
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
     prompt: Optional[str] = None,
+    social_provider: Optional[str] = None,
+    organization: Optional[str] = None,
+    login_hint: Optional[str] = None,
     auth_origin: Optional[str] = None,
 ) -> str:
     """Build a 23Pass Login ('Continue with 23Pass') OIDC authorization URL with PKCE S256."""
@@ -281,6 +352,17 @@ def build_login_url(
         params.append(("acr_values", "urn:23pass:aal:3"))
     if prompt and prompt.strip():
         params.append(("prompt", prompt.strip()))
+    if social_provider is not None:
+        normalized_social = _normalize_social_provider(social_provider)
+        if not normalized_social:
+            raise ValueError(
+                f"23Pass Login social_provider must be one of 'google', 'microsoft', or 'github' (got {social_provider!r})"
+            )
+        params.append(("social_provider", normalized_social))
+    if organization and organization.strip():
+        params.append(("organization", organization.strip()))
+    if login_hint and login_hint.strip():
+        params.append(("login_hint", login_hint.strip()))
 
     return f"{issuer}/oidc/authorize?{urllib.parse.urlencode(params)}"
 
@@ -293,6 +375,9 @@ def create_login_request(
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
     prompt: Optional[str] = None,
+    social_provider: Optional[str] = None,
+    organization: Optional[str] = None,
+    login_hint: Optional[str] = None,
     state: Optional[str] = None,
     nonce: Optional[str] = None,
     auth_origin: Optional[str] = None,
@@ -312,6 +397,9 @@ def create_login_request(
         min_strength=min_strength,
         require_hardware_key=require_hardware_key,
         prompt=prompt,
+        social_provider=social_provider,
+        organization=organization,
+        login_hint=login_hint,
         auth_origin=issuer,
     )
     return Pass23LoginRequest(
@@ -325,6 +413,22 @@ def create_login_request(
     )
 
 
+def _validate_id_token_header(header: Dict[str, Any]) -> None:
+    """Validate JWS protected header for 23Pass Login RS256 ID Tokens (RFC 7515 / RFC 7797)."""
+    alg = header.get("alg")
+    if alg != "RS256":
+        raise ValueError(f"Unexpected 23Pass Login id_token alg: {alg!r} (expected 'RS256')")
+    typ = header.get("typ")
+    if typ is not None and (not isinstance(typ, str) or typ.upper() != "JWT"):
+        raise ValueError(f"Unexpected 23Pass Login id_token typ: {typ!r} (expected 'JWT')")
+    # LOW-03 (Internal Pentest #10): Reject unsupported critical header extensions (RFC 7515 §4.1.11)
+    # and unencoded payload claims (`b64: false` or non-boolean `b64`, RFC 7797).
+    if "crit" in header:
+        raise ValueError("Unsupported 23Pass Login id_token critical header parameter (crit)")
+    if "b64" in header and header.get("b64") is not True:
+        raise ValueError("Unsupported 23Pass Login id_token b64 header parameter (RFC 7797)")
+
+
 def _validate_id_token_claims(
     id_token: str,
     *,
@@ -333,6 +437,8 @@ def _validate_id_token_claims(
     expected_nonce: Optional[str] = None,
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
+    allow_idp_only_sso: bool = False,
+    allow_social_login: bool = False,
     now_ts: Optional[int] = None,
 ) -> Pass23LoginClaims:
     """Internal claim validation helper — always verify RS256 signature via verify_login_id_token."""
@@ -342,9 +448,7 @@ def _validate_id_token_claims(
     header = _b64url_decode_json(parts[0])
     payload = _b64url_decode_json(parts[1])
 
-    alg = header.get("alg")
-    if alg != "RS256":
-        raise ValueError(f"Unexpected 23Pass Login id_token alg: {alg!r} (expected 'RS256')")
+    _validate_id_token_header(header)
 
     iss = str(payload.get("iss") or "").rstrip("/")
     if iss != expected_issuer:
@@ -372,10 +476,18 @@ def _validate_id_token_claims(
             raise ValueError("23Pass Login id_token azp mismatch")
 
     now = int(time.time()) if now_ts is None else int(now_ts)
-    exp = int(payload.get("exp") or 0)
-    iat = int(payload.get("iat") or 0)
+    raw_exp = payload.get("exp")
+    raw_iat = payload.get("iat")
+    if isinstance(raw_exp, bool) or not isinstance(raw_exp, (int, float)):
+        raise ValueError("23Pass Login id_token is missing numeric exp claim")
+    if isinstance(raw_iat, bool) or not isinstance(raw_iat, (int, float)):
+        raise ValueError("23Pass Login id_token is missing numeric iat claim")
+    exp = int(raw_exp)
+    iat = int(raw_iat)
     if exp <= now - 30:
         raise ValueError("23Pass Login id_token has expired")
+    if iat <= 0 or iat > now + 30:
+        raise ValueError("23Pass Login id_token iat is invalid or in the future")
 
     if "nbf" in payload and payload["nbf"] is not None:
         raw_nbf = payload["nbf"]
@@ -393,13 +505,24 @@ def _validate_id_token_claims(
         if not actual_nonce or not hmac.compare_digest(actual_nonce, expected_nonce):
             raise ValueError("23Pass Login id_token nonce mismatch")
 
-    if payload.get("kyc_verified") is not True:
-        raise ValueError("23Pass Login id_token is not kyc_verified")
+    social_provider = _resolve_social_provider_claim(payload)
+    sso_authenticated = payload.get("sso_authenticated") is True
+    is_idp_only_sso = allow_idp_only_sso and sso_authenticated
+    is_social_only_candidate = allow_social_login and social_provider is not None
+    kyc_verified = payload.get("kyc_verified") is True
+    if not kyc_verified and not is_idp_only_sso:
+        if not is_social_only_candidate:
+            raise ValueError("23Pass Login id_token is not kyc_verified")
+        if payload.get("email_verified") is False:
+            raise ValueError("23Pass Login social id_token requires a verified email address")
 
-    kyc_strength = _normalize_strength(payload.get("kyc_strength"), "lite")
+    kyc_strength = "none" if not kyc_verified else _normalize_strength(payload.get("kyc_strength"), "lite")
+    # MED-13 (Internal Pentest #11): Enforce min_strength unconditionally whenever specified so
+    # combining allow_idp_only_sso=True with min_strength never accepts unverified IdP-only SSO
+    # while rejecting stronger Lite/Standard KYC+SSO tokens.
     if min_strength:
         req_strength = _normalize_strength(min_strength, "lite")
-        if not _satisfies_strength(kyc_strength, req_strength):
+        if not kyc_verified or kyc_strength == "none" or not _satisfies_strength(kyc_strength, req_strength):
             raise ValueError(
                 f"23Pass Login assurance strength '{kyc_strength}' does not meet required '{req_strength}'"
             )
@@ -420,10 +543,79 @@ def _validate_id_token_claims(
     parsed_email = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
     raw_email_verified = payload.get("email_verified")
     parsed_email_verified = raw_email_verified if isinstance(raw_email_verified, bool) else None
+    raw_name = payload.get("name")
+    parsed_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    raw_org_id = payload.get("org_id")
+    parsed_org_id = raw_org_id.strip() if isinstance(raw_org_id, str) and raw_org_id.strip() else None
+    raw_ext_org_id = payload.get("external_org_id")
+    parsed_ext_org_id = raw_ext_org_id if isinstance(raw_ext_org_id, str) else None
+    raw_org_name = payload.get("org_name")
+    parsed_org_name = raw_org_name.strip() if isinstance(raw_org_name, str) and raw_org_name.strip() else None
+    raw_org_slug = payload.get("org_slug")
+    parsed_org_slug = raw_org_slug.strip() if isinstance(raw_org_slug, str) and raw_org_slug.strip() else None
+    raw_org_tier = payload.get("org_verification_tier")
+    parsed_org_tier = (
+        raw_org_tier
+        if raw_org_tier in ("standard", "kyb_verified", "regulated_enterprise")
+        else None
+    )
+    raw_idp_provider = payload.get("idp_provider")
+    parsed_idp_provider = (
+        raw_idp_provider.strip()
+        if isinstance(raw_idp_provider, str) and raw_idp_provider.strip()
+        else None
+    )
+    raw_idp_protocol = payload.get("idp_protocol")
+    parsed_idp_protocol = raw_idp_protocol if raw_idp_protocol in ("oidc", "saml") else None
+    raw_groups = payload.get("groups")
+    raw_idp_groups = payload.get("idp_groups")
+    parsed_groups = (
+        [str(x) for x in raw_groups if isinstance(x, str)]
+        if isinstance(raw_groups, list)
+        else (
+            [str(x) for x in raw_idp_groups if isinstance(x, str)]
+            if isinstance(raw_idp_groups, list)
+            else []
+        )
+    )
+    parsed_idp_groups = (
+        [str(x) for x in raw_idp_groups if isinstance(x, str)]
+        if isinstance(raw_idp_groups, list)
+        else list(parsed_groups)
+    )
+    raw_roles = payload.get("roles")
+    raw_org_roles = payload.get("org_roles")
+    parsed_roles = (
+        [str(x) for x in raw_roles if isinstance(x, str)]
+        if isinstance(raw_roles, list)
+        else (
+            [str(x) for x in raw_org_roles if isinstance(x, str)]
+            if isinstance(raw_org_roles, list)
+            else []
+        )
+    )
+    parsed_org_roles = (
+        [str(x) for x in raw_org_roles if isinstance(x, str)]
+        if isinstance(raw_org_roles, list)
+        else list(parsed_roles)
+    )
+    raw_org_role = payload.get("org_role")
+    parsed_org_role = (
+        raw_org_role.strip()
+        if isinstance(raw_org_role, str) and raw_org_role.strip()
+        else (parsed_org_roles[0] if parsed_org_roles else None)
+    )
 
     amr_raw = payload.get("amr")
     factors_raw = payload.get("verified_factors")
     auth_time_raw = payload.get("auth_time")
+
+    raw_kyc_lane = payload.get("kyc_lane")
+    parsed_kyc_lane = (
+        raw_kyc_lane.strip()
+        if isinstance(raw_kyc_lane, str) and raw_kyc_lane.strip()
+        else ("default_id_sms" if kyc_verified else "none")
+    )
 
     return Pass23LoginClaims(
         sub=sub,
@@ -435,10 +627,10 @@ def _validate_id_token_claims(
         nonce=str(payload["nonce"]) if isinstance(payload.get("nonce"), str) else None,
         acr=str(payload["acr"]) if isinstance(payload.get("acr"), str) else None,
         amr=[str(x) for x in amr_raw if isinstance(x, str)] if isinstance(amr_raw, list) else [],
-        kyc_verified=True,
+        kyc_verified=kyc_verified,
         kyc_strength=kyc_strength,
-        kyc_lane=str(payload.get("kyc_lane") or "default_id_sms"),
-        country=str(payload.get("country") or "AU"),
+        kyc_lane=parsed_kyc_lane,
+        country=str(payload.get("country") or ("AU" if kyc_verified else "")),
         verified_factors=(
             [str(x) for x in factors_raw if isinstance(x, str)]
             if isinstance(factors_raw, list)
@@ -448,6 +640,21 @@ def _validate_id_token_claims(
         hardware_key_verified=hardware_key_verified,
         email=parsed_email,
         email_verified=parsed_email_verified,
+        name=parsed_name,
+        sso_authenticated=sso_authenticated,
+        social_provider=social_provider,
+        org_id=parsed_org_id,
+        external_org_id=parsed_ext_org_id,
+        org_name=parsed_org_name,
+        org_slug=parsed_org_slug,
+        org_verification_tier=parsed_org_tier,
+        idp_provider=parsed_idp_provider,
+        idp_protocol=parsed_idp_protocol,
+        groups=parsed_groups,
+        roles=parsed_roles,
+        org_roles=parsed_org_roles,
+        org_role=parsed_org_role,
+        idp_groups=parsed_idp_groups,
     )
 
 
@@ -458,6 +665,8 @@ def verify_login_id_token(
     expected_nonce: Optional[str] = None,
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
+    allow_idp_only_sso: bool = False,
+    allow_social_login: bool = False,
     auth_origin: Optional[str] = None,
     now_ts: Optional[int] = None,
     timeout_seconds: float = 5.0,
@@ -474,8 +683,7 @@ def verify_login_id_token(
     if len(parts) != 3 or not all(parts):
         raise ValueError("23Pass Login id_token is not a valid 3-part JWT")
     header = _b64url_decode_json(parts[0])
-    if header.get("alg") != "RS256":
-        raise ValueError(f"Unexpected 23Pass Login id_token alg: {header.get('alg')!r} (expected 'RS256')")
+    _validate_id_token_header(header)
 
     kid = header.get("kid")
     kid_str = str(kid) if isinstance(kid, str) and kid.strip() else None
@@ -517,6 +725,8 @@ def verify_login_id_token(
         expected_nonce=expected_nonce,
         min_strength=min_strength,
         require_hardware_key=require_hardware_key,
+        allow_idp_only_sso=allow_idp_only_sso,
+        allow_social_login=allow_social_login,
         now_ts=now_ts,
     )
 
@@ -531,6 +741,8 @@ def exchange_login_code(
     expected_nonce: Optional[str] = None,
     min_strength: Optional[str] = None,
     require_hardware_key: bool = False,
+    allow_idp_only_sso: bool = False,
+    allow_social_login: bool = False,
     auth_origin: Optional[str] = None,
     timeout_seconds: float = 8.0,
     now_ts: Optional[int] = None,
@@ -610,6 +822,8 @@ def exchange_login_code(
         expected_nonce=expected_nonce,
         min_strength=min_strength,
         require_hardware_key=require_hardware_key,
+        allow_idp_only_sso=allow_idp_only_sso,
+        allow_social_login=allow_social_login,
         auth_origin=issuer,
         now_ts=now_ts,
         timeout_seconds=timeout_seconds,

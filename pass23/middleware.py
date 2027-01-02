@@ -3,9 +3,39 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
-from .client import CALLBACK_PATH, Pass23Config, Pass23Guard, canonicalize_pathname
+from .client import (
+    CALLBACK_PATH,
+    Pass23Config,
+    Pass23Guard,
+    canonicalize_pathname,
+    has_suspicious_raw_path_syntax,
+)
 
 MAX_CALLBACK_BODY_BYTES = 64 * 1024
+
+
+def _extract_raw_pathname(raw_target: str) -> str:
+    """Extract unnormalized raw pathname from ASGI raw_path or WSGI RAW_URI/REQUEST_URI
+    without URL-parser dot-segment collapsing (strips http(s)://host, ?query, and #fragment)."""
+    target = raw_target
+    lower = target.lower()
+    if lower.startswith("http://") or lower.startswith("https://"):
+        after_scheme = target[target.index("://") + 3 :]
+        delim_idx = -1
+        for idx, ch in enumerate(after_scheme):
+            if ch in ("/", "\\", "?", "#"):
+                delim_idx = idx
+                break
+        if delim_idx == -1:
+            target = "/"
+        else:
+            rest = after_scheme[delim_idx:]
+            target = rest if rest.startswith("/") else f"/{rest}"
+    if "#" in target:
+        target = target.split("#", 1)[0]
+    if "?" in target:
+        target = target.split("?", 1)[0]
+    return target or "/"
 
 
 class Pass23ASGIMiddleware:
@@ -33,7 +63,7 @@ class Pass23ASGIMiddleware:
         path = str(scope.get("path", "/"))
         raw_path_bytes = scope.get("raw_path")
         raw_path_str: Optional[str] = (
-            raw_path_bytes.decode("latin1")
+            _extract_raw_pathname(raw_path_bytes.decode("latin1"))
             if isinstance(raw_path_bytes, (bytes, bytearray)) and raw_path_bytes
             else None
         )
@@ -49,7 +79,13 @@ class Pass23ASGIMiddleware:
         host = headers.get("host") or "localhost"
 
         body = b""
-        if scope_type == "http" and canonical == CALLBACK_PATH and method == "POST":
+        # P17-LOW-12: Only drain callback request body when raw path has no suspicious traversal syntax.
+        if (
+            scope_type == "http"
+            and canonical == CALLBACK_PATH
+            and method == "POST"
+            and not has_suspicious_raw_path_syntax(raw_path_str or path)
+        ):
             chunks: List[bytes] = []
             total_bytes = 0
             while True:
@@ -150,7 +186,7 @@ class Pass23WSGIMiddleware:
         path = f"{script_name.rstrip('/')}{path_info}" if script_name else path_info
         raw_uri = environ.get("RAW_URI") or environ.get("REQUEST_URI")
         raw_path: Optional[str] = (
-            str(raw_uri).split("?", 1)[0] if isinstance(raw_uri, str) and raw_uri else None
+            _extract_raw_pathname(str(raw_uri)) if isinstance(raw_uri, str) and raw_uri else None
         )
         canonical = canonicalize_pathname(raw_path or path)
         query_string = str(environ.get("QUERY_STRING", ""))
@@ -158,7 +194,12 @@ class Pass23WSGIMiddleware:
         host = environ.get("HTTP_HOST") or "localhost"
 
         body = b""
-        if canonical == CALLBACK_PATH and method == "POST":
+        # P17-LOW-12: Only drain callback request body when raw path has no suspicious traversal syntax.
+        if (
+            canonical == CALLBACK_PATH
+            and method == "POST"
+            and not has_suspicious_raw_path_syntax(raw_path or path)
+        ):
             raw_len = environ.get("CONTENT_LENGTH")
             try:
                 length: Optional[int] = int(raw_len) if raw_len not in (None, "") else None

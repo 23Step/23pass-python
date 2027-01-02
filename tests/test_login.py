@@ -12,6 +12,8 @@ from pass23 import (
     exchange_login_code,
     fetch_login_userinfo,
     generate_pkce_pair,
+    is_kyc_verified_claims,
+    satisfies_login_step_up,
     verify_login_id_token,
 )
 
@@ -346,6 +348,336 @@ class TestPass23Login(unittest.TestCase):
         self.assertEqual(claims.records_match_status, "match")
         self.assertEqual(claims.email, "alice@bank.example.com.au")
         self.assertIs(claims.email_verified, True)
+
+    def test_iat_clock_skew_and_enterprise_sso_claims_med10(self) -> None:
+        now = int(time.time())
+        jwks = _test_jwks("oidc-sso")
+
+        # Future iat beyond 30s skew rejected
+        future_iat_tok = _sign_rs256_jwt(
+            {"alg": "RS256", "kid": "oidc-sso"},
+            {
+                "iss": "https://auth.23pass.com",
+                "sub": "p23_future_iat",
+                "aud": "p23oidc_sso",
+                "iat": now + 120,
+                "exp": now + 600,
+                "kyc_verified": True,
+                "kyc_strength": "standard",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "iat"):
+            verify_login_id_token(future_iat_tok, client_id="p23oidc_sso", now_ts=now, jwks=jwks)
+
+        # Missing iat rejected
+        missing_iat_tok = _sign_rs256_jwt(
+            {"alg": "RS256", "kid": "oidc-sso"},
+            {
+                "iss": "https://auth.23pass.com",
+                "sub": "p23_missing_iat",
+                "aud": "p23oidc_sso",
+                "exp": now + 600,
+                "kyc_verified": True,
+                "kyc_strength": "standard",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "iat"):
+            verify_login_id_token(missing_iat_tok, client_id="p23oidc_sso", now_ts=now, jwks=jwks)
+
+        # Enterprise SSO claims + IdP-only SSO opt-in
+        sso_tok = _sign_rs256_jwt(
+            {"alg": "RS256", "kid": "oidc-sso"},
+            {
+                "iss": "https://auth.23pass.com",
+                "sub": "p23_sso_user_1",
+                "aud": "p23oidc_sso",
+                "iat": now,
+                "exp": now + 600,
+                "kyc_verified": False,
+                "kyc_strength": "none",
+                "name": "Alice Staff",
+                "email": "alice@acme.com.au",
+                "email_verified": True,
+                "sso_authenticated": True,
+                "org_id": "corg_acme",
+                "external_org_id": "ext_acme_1",
+                "org_name": "Acme Pty Ltd",
+                "org_slug": "acme",
+                "org_verification_tier": "kyb_verified",
+                "idp_provider": "entra",
+                "idp_protocol": "oidc",
+                "groups": ["Engineering", "Admins"],
+                "roles": ["admin", "member"],
+            },
+        )
+        # Rejected by default when allow_idp_only_sso=False
+        with self.assertRaisesRegex(ValueError, "kyc_verified"):
+            verify_login_id_token(sso_tok, client_id="p23oidc_sso", now_ts=now, jwks=jwks)
+
+        # Accepted with allow_idp_only_sso=True and exposes all Enterprise SSO claims
+        sso_claims = verify_login_id_token(
+            sso_tok,
+            client_id="p23oidc_sso",
+            allow_idp_only_sso=True,
+            now_ts=now,
+            jwks=jwks,
+        )
+        self.assertTrue(sso_claims.sso_authenticated)
+        self.assertFalse(sso_claims.kyc_verified)
+        self.assertEqual(sso_claims.kyc_strength, "none")
+        self.assertEqual(sso_claims.name, "Alice Staff")
+        self.assertEqual(sso_claims.org_id, "corg_acme")
+        self.assertEqual(sso_claims.external_org_id, "ext_acme_1")
+        self.assertEqual(sso_claims.org_name, "Acme Pty Ltd")
+        self.assertEqual(sso_claims.org_slug, "acme")
+        self.assertEqual(sso_claims.org_verification_tier, "kyb_verified")
+        self.assertEqual(sso_claims.idp_provider, "entra")
+        self.assertEqual(sso_claims.idp_protocol, "oidc")
+        self.assertEqual(sso_claims.groups, ["Engineering", "Admins"])
+        self.assertEqual(sso_claims.idp_groups, ["Engineering", "Admins"])
+        self.assertEqual(sso_claims.roles, ["admin", "member"])
+        self.assertEqual(sso_claims.org_roles, ["admin", "member"])
+        self.assertEqual(sso_claims.org_role, "admin")
+
+        # Authorize URL forwards organization and login_hint
+        sso_url = build_login_url(
+            client_id="p23oidc_sso",
+            redirect_uri="https://app.example.com.au/cb",
+            code_challenge="chal",
+            state="st",
+            organization="acme",
+            login_hint="alice@acme.com.au",
+        )
+        sso_qs = urllib.parse.parse_qs(urllib.parse.urlparse(sso_url).query)
+        self.assertEqual(sso_qs["organization"], ["acme"])
+        self.assertEqual(sso_qs["login_hint"], ["alice@acme.com.au"])
+
+    def test_internal_pentest_5_med15_and_low12(self) -> None:
+        now = int(time.time())
+        jwks = _test_jwks("oidc-p5")
+
+        # MED-15: Missing kyc_lane on IdP-only SSO (kyc_verified=False) defaults to "none" (never "default_id_sms")
+        idp_only_tok = _sign_rs256_jwt(
+            {"alg": "RS256", "typ": "JWT", "kid": "oidc-p5"},
+            {
+                "iss": "https://auth.23pass.com",
+                "sub": "p23_py_idp_only",
+                "aud": "p23oidc_p5",
+                "iat": now,
+                "exp": now + 600,
+                "kyc_verified": False,
+                "kyc_strength": "none",
+                "sso_authenticated": True,
+            },
+        )
+        sso_claims = verify_login_id_token(
+            idp_only_tok,
+            client_id="p23oidc_p5",
+            allow_idp_only_sso=True,
+            now_ts=now,
+            jwks=jwks,
+        )
+        self.assertFalse(sso_claims.kyc_verified)
+        self.assertEqual(sso_claims.kyc_strength, "none")
+        self.assertEqual(sso_claims.kyc_lane, "none")
+
+        # LOW-12: Reject unexpected non-JWT typ headers (cross-type JWT confusion defense)
+        for bad_typ in ("at+jwt", "23pass+sd-jwt", "dpop+jwt"):
+            bad_typ_tok = _sign_rs256_jwt(
+                {"alg": "RS256", "typ": bad_typ, "kid": "oidc-p5"},
+                {
+                    "iss": "https://auth.23pass.com",
+                    "sub": "p23_py_badtyp",
+                    "aud": "p23oidc_p5",
+                    "iat": now,
+                    "exp": now + 600,
+                    "kyc_verified": True,
+                    "kyc_strength": "standard",
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "typ"):
+                verify_login_id_token(bad_typ_tok, client_id="p23oidc_p5", now_ts=now, jwks=jwks)
+
+    def test_internal_pentest_10_low03_rejects_crit_and_non_true_b64(self) -> None:
+        from pass23.login import _validate_id_token_claims
+
+        now = int(time.time())
+        jwks = _test_jwks("oidc-p10")
+        base_payload = {
+            "iss": "https://auth.23pass.com",
+            "sub": "p23_py_p10",
+            "aud": "p23oidc_p10",
+            "iat": now,
+            "exp": now + 600,
+            "kyc_verified": True,
+            "kyc_strength": "standard",
+        }
+
+        for crit_val in (["exp"], [], None):
+            tok = _sign_rs256_jwt(
+                {"alg": "RS256", "typ": "JWT", "kid": "oidc-p10", "crit": crit_val},
+                base_payload,
+            )
+            with self.assertRaisesRegex(ValueError, "crit"):
+                verify_login_id_token(tok, client_id="p23oidc_p10", now_ts=now, jwks=jwks)
+            with self.assertRaisesRegex(ValueError, "crit"):
+                _validate_id_token_claims(
+                    tok,
+                    expected_issuer="https://auth.23pass.com",
+                    expected_client_id="p23oidc_p10",
+                    now_ts=now,
+                )
+
+        for bad_b64 in (False, None, "true", 1, 0):
+            tok = _sign_rs256_jwt(
+                {"alg": "RS256", "typ": "JWT", "kid": "oidc-p10", "b64": bad_b64},
+                base_payload,
+            )
+            with self.assertRaisesRegex(ValueError, "b64"):
+                verify_login_id_token(tok, client_id="p23oidc_p10", now_ts=now, jwks=jwks)
+            with self.assertRaisesRegex(ValueError, "b64"):
+                _validate_id_token_claims(
+                    tok,
+                    expected_issuer="https://auth.23pass.com",
+                    expected_client_id="p23oidc_p10",
+                    now_ts=now,
+                )
+
+        # Explicit boolean True b64 (standard base64url payload) remains accepted
+        ok_b64_tok = _sign_rs256_jwt(
+            {"alg": "RS256", "typ": "JWT", "kid": "oidc-p10", "b64": True},
+            base_payload,
+        )
+        claims = verify_login_id_token(ok_b64_tok, client_id="p23oidc_p10", now_ts=now, jwks=jwks)
+        self.assertEqual(claims.sub, "p23_py_p10")
+
+    def test_internal_pentest_11_med13_min_strength_enforced_with_allow_idp_only_sso(self):
+        now = 1_790_000_000
+        jwks = _test_jwks("oidc-p11")
+        idp_only_payload = {
+            "iss": "https://auth.23pass.com",
+            "sub": "p23_py_idp_only_med13",
+            "aud": "p23oidc_p11",
+            "iat": now,
+            "exp": now + 600,
+            "kyc_verified": False,
+            "kyc_strength": "none",
+            "kyc_lane": "none",
+            "sso_authenticated": True,
+            "sso_provider": "entra",
+        }
+        tok = _sign_rs256_jwt({"alg": "RS256", "typ": "JWT", "kid": "oidc-p11"}, idp_only_payload)
+
+        # Without min_strength, IdP-only SSO is allowed when allow_idp_only_sso=True
+        claims = verify_login_id_token(
+            tok,
+            client_id="p23oidc_p11",
+            allow_idp_only_sso=True,
+            now_ts=now,
+            jwks=jwks,
+        )
+        self.assertFalse(claims.kyc_verified)
+        self.assertTrue(claims.sso_authenticated)
+
+        # With min_strength set, IdP-only SSO MUST be rejected instead of bypassing min_strength
+        with self.assertRaisesRegex(ValueError, "strength|kyc"):
+            verify_login_id_token(
+                tok,
+                client_id="p23oidc_p11",
+                allow_idp_only_sso=True,
+                min_strength="standard",
+                now_ts=now,
+                jwks=jwks,
+            )
+
+    def test_social_only_login_and_social_provider_hint(self):
+        req = create_login_request(
+            client_id="p23oidc_social_py",
+            redirect_uri="https://23security.io/api/auth/callback",
+            prompt="select_account",
+            social_provider="github",
+        )
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.authorize_url).query)
+        self.assertEqual(qs.get("social_provider"), ["github"])
+        self.assertEqual(qs.get("prompt"), ["select_account"])
+
+        with self.assertRaisesRegex(ValueError, "social_provider"):
+            build_login_url(
+                client_id="p23oidc_social_py",
+                redirect_uri="https://23security.io/api/auth/callback",
+                code_challenge=req.code_challenge,
+                state=req.state,
+                social_provider="invalid",
+            )
+
+        now = 1_790_000_000
+        jwks = _test_jwks("oidc-social-py")
+        social_payload = {
+            "iss": "https://auth.23pass.com",
+            "sub": "p23_py_social_1",
+            "aud": "p23oidc_social_py",
+            "iat": now,
+            "exp": now + 600,
+            "kyc_verified": False,
+            "kyc_strength": "none",
+            "kyc_lane": "social_google",
+            "acr": "urn:23pass:social:google",
+            "social_provider": "google",
+            "email": "alice@example.com",
+            "email_verified": True,
+        }
+        tok = _sign_rs256_jwt({"alg": "RS256", "typ": "JWT", "kid": "oidc-social-py"}, social_payload)
+
+        # Rejected by default
+        with self.assertRaisesRegex(ValueError, "kyc_verified"):
+            verify_login_id_token(tok, client_id="p23oidc_social_py", now_ts=now, jwks=jwks)
+
+        # Accepted with allow_social_login=True
+        claims = verify_login_id_token(
+            tok,
+            client_id="p23oidc_social_py",
+            allow_social_login=True,
+            now_ts=now,
+            jwks=jwks,
+        )
+        self.assertFalse(claims.kyc_verified)
+        self.assertEqual(claims.social_provider, "google")
+        self.assertFalse(is_kyc_verified_claims(claims))
+        self.assertFalse(satisfies_login_step_up(claims))
+
+        # Never bypasses min_strength or require_hardware_key
+        with self.assertRaisesRegex(ValueError, "strength"):
+            verify_login_id_token(
+                tok,
+                client_id="p23oidc_social_py",
+                allow_social_login=True,
+                min_strength="lite",
+                now_ts=now,
+                jwks=jwks,
+            )
+        with self.assertRaisesRegex(ValueError, "hardware_key"):
+            verify_login_id_token(
+                tok,
+                client_id="p23oidc_social_py",
+                allow_social_login=True,
+                require_hardware_key=True,
+                now_ts=now,
+                jwks=jwks,
+            )
+
+        # Unverified social email rejected even with allow_social_login=True
+        unverified_tok = _sign_rs256_jwt(
+            {"alg": "RS256", "typ": "JWT", "kid": "oidc-social-py"},
+            {**social_payload, "email_verified": False},
+        )
+        with self.assertRaisesRegex(ValueError, "verified email"):
+            verify_login_id_token(
+                unverified_tok,
+                client_id="p23oidc_social_py",
+                allow_social_login=True,
+                now_ts=now,
+                jwks=jwks,
+            )
 
 
 if __name__ == "__main__":

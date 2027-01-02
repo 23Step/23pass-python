@@ -7,6 +7,7 @@ from .client import (
     Pass23RequestContext,
     Pass23VerifyResult,
     canonicalize_pathname,
+    evaluate_edge_latency_anomaly,
     verify_token,
 )
 from .identity import (
@@ -30,6 +31,8 @@ from .login import (
     exchange_login_code,
     fetch_login_userinfo,
     generate_pkce_pair,
+    is_kyc_verified_claims,
+    satisfies_login_step_up,
     verify_login_id_token,
 )
 from .middleware import Pass23ASGIMiddleware, Pass23WSGIMiddleware
@@ -54,12 +57,15 @@ __all__ = [
     "clear_login_jwks_cache",
     "create_identity_session",
     "create_login_request",
+    "evaluate_edge_latency_anomaly",
     "exchange_login_code",
     "fetch_login_userinfo",
     "generate_pkce_pair",
     "get_identity_session",
+    "is_kyc_verified_claims",
     "list_identity_sessions",
     "redact_identity_session",
+    "satisfies_login_step_up",
     "verify_login_id_token",
     "verify_token",
     "verify_webhook_signature",
